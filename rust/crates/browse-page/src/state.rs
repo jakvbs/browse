@@ -16,6 +16,8 @@ pub struct RefTarget {
     pub selector: String,
     pub role: String,
     pub name: Option<String>,
+    /// True when getByRole cannot find this element by its shown role and name (href-less clickable or icon-named close).
+    pub clickable: bool,
     /// Set when the element is inside an iframe: the frame and its document generation when the ref was captured.
     pub frame: Option<(String, u64)>,
 }

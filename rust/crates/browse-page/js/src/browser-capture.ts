@@ -27,6 +27,7 @@ const captureSnapshotInBrowser = (
     labelledName,
     safeText,
     accessibleName,
+    guessedName,
     roleFor,
     identityNameFor,
   } = naming
@@ -731,6 +732,84 @@ const captureSnapshotInBrowser = (
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role))
   }
   const isLinkElement = (element: Element): boolean => roleFor(element) === "link"
+
+  // Prefer the deepest named target. A list or table can inherit one cursor for all of its items.
+  const clickables = new Set<Element>()
+  {
+    const found: Element[] = []
+    const cursorOnly = new Set<Element>()
+    let visited = 0
+    const skippedTags = new Set(["script", "style", "template", "noscript", "head", "label", "option", "optgroup", "br", "hr"])
+    const visit = (node: Element | ShadowRoot, parentCursor: string): void => {
+      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+        if (++visited > 20_000) return
+        const local = child.localName
+        if (skippedTags.has(local) || frameTags.has(local)) continue
+        const style = styleOf(child)
+        if (style.display === "none") continue
+        if (isInteractiveElement(child)) continue
+        const cursor = style.cursor
+        const tabindex = child.getAttribute("tabindex")
+        const pointerStart = cursor === "pointer" && parentCursor !== "pointer"
+        const focusable = tabindex !== null && Number(tabindex) >= 0
+        const onclick = child.hasAttribute("onclick")
+        const link = local === "a" && !(child.hasAttribute("name") && !child.hasAttribute("class"))
+        if (onclick || link || focusable || pointerStart) {
+          found.push(child)
+          if (!onclick && !link) cursorOnly.add(child)
+        }
+        if (local === "svg") continue
+        if (child.shadowRoot) visit(child.shadowRoot, cursor)
+        if (child.firstElementChild) visit(child, cursor)
+      }
+    }
+    if (root.shadowRoot) visit(root.shadowRoot, styleOf(root).cursor)
+    visit(root, styleOf(root).cursor)
+    const expanded = found.flatMap((element) => {
+      if (!cursorOnly.has(element)) return [element]
+      const items = element instanceof HTMLTableElement || element instanceof HTMLTableSectionElement
+        ? Array.from(element.rows)
+        : element instanceof HTMLUListElement || element instanceof HTMLOListElement
+          ? Array.from(element.children).filter((child) => child.localName === "li")
+          : []
+      if (items.length === 0) return [element]
+      for (const item of items) cursorOnly.add(item)
+      return items
+    })
+    const qualified = new Set([...new Set(expanded)].filter((element) => {
+      if (element === root || element === document.body || element === document.documentElement) return false
+      if (!isVisible(element) || element.closest("[aria-hidden='true']") || !accessibleName(element)) return false
+      if (cursorOnly.has(element) && safeText(element).length > 200) return false
+      return !Array.from(element.querySelectorAll(controlSelector)).some(isVisible)
+    }))
+    const outer = new Set<Element>()
+    for (const element of qualified) {
+      for (let node = parentElementOrHost(element); node && node !== root; node = parentElementOrHost(node)) {
+        if (qualified.has(node)) outer.add(node)
+      }
+    }
+    for (const element of qualified) {
+      if (!outer.has(element)) clickables.add(element)
+    }
+  }
+  const clickableRole = (element: Element, role: string): string | undefined => {
+    switch (role) {
+      case "heading":
+      case "row":
+      case "cell":
+      case "gridcell":
+      case "columnheader":
+      case "rowheader":
+        return role
+      case "listitem":
+        return labelledName(element) ? role : undefined
+      case "img":
+        return element.getAttribute("alt") || labelledName(element) ? role : undefined
+      default:
+        return
+    }
+  }
+
   const structuralKeys = new WeakMap<Element, string>()
   let nextStructuralKey = 1
   const structuralKey = (element: Element): string => {
@@ -829,6 +908,9 @@ const captureSnapshotInBrowser = (
     const parentInteractive = element.closest?.("a[href], button, [role='button'], [role='option'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox']")
     if (parentInteractive && containsFlat(root, parentInteractive) && isVisible(parentInteractive)) {
       return true
+    }
+    for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
+      if (clickables.has(node)) return true
     }
     const headingText = accessibleName(element)
     if (!headingText) return false
@@ -1023,11 +1105,11 @@ const captureSnapshotInBrowser = (
       } else {
         headingDepthCache.set(child, lastHeadingLevel)
       }
-      if (isCandidateElement(child)) yield child
+      if (isCandidateElement(child) || clickables.has(child)) yield child
       if (collapsedNavigation.has(child)) return
       yield* visitChildren(child)
     }
-    if (isCandidateElement(scope)) yield scope
+    if (isCandidateElement(scope) || clickables.has(scope)) yield scope
     yield* visitChildren(scope)
   }
 
@@ -1099,11 +1181,13 @@ const captureSnapshotInBrowser = (
     if (role === "option" && element.querySelector?.("a[href], button")) {
       continue
     }
-    const isInteractive = !isFrame && isInteractiveElement(element)
+    const isNativeInteractive = !isFrame && isInteractiveElement(element)
+    const isClickable = !isFrame && !isNativeInteractive && clickables.has(element)
+    const isInteractive = isNativeInteractive || isClickable
     if (isHeading && !isInteractive && isRedundantHeadingForLink(element)) continue
     const isSafetyText = role === "alert" || role === "status" || role === "alertdialog"
     const isParagraph = element.localName === "p"
-    const isStructural = isFrame || (!isInteractive && isStructuralElement(element))
+    const isStructural = isFrame || (!isNativeInteractive && isStructuralElement(element))
     // Interactive mode keeps only controls, alerts/status/alertdialogs, and frames (so controls inside iframes stay reachable).
     if (settings.interactive) {
       if (!isInteractive && !isSafetyText && !isFrame) continue
@@ -1114,13 +1198,13 @@ const captureSnapshotInBrowser = (
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel")) {
         continue
       }
-      if (role === "listitem" && isRedundantListItem(element)) {
+      if (role === "listitem" && !isClickable && isRedundantListItem(element)) {
         continue
       }
       if (role === "table" && isLayoutTable(element)) {
         continue
       }
-      if (role === "row") {
+      if (role === "row" && !isClickable) {
         const parentTable = element.closest?.("table, [role='table']") ?? null
         if (parentTable ? (isLayoutTable(parentTable) || (hasNestedTable(parentTable) && Boolean(element.querySelector?.("table, [role='table']")))) : Boolean(element.querySelector?.("table, [role='table']"))) {
           continue
@@ -1180,21 +1264,24 @@ const captureSnapshotInBrowser = (
     })()
     // Keep empty names for roles checked by ref resolution. A plain contenteditable div's text is its value.
     const checkName = identityName !== "" || interactiveRoles.has(role) || role === "listbox"
+    const shownRole = isClickable ? clickableRole(element, role) ?? "clickable" : role
     const added = add({
       depth: baseDepth + parentKeys.length,
       baseDepth: settings.interactive ? 0 : baseDepth,
       ...(isStructural ? { key: structuralKey(element) } : {}),
       ...(parentKeys.length > 0 ? { parentKeys } : {}),
-      role,
+      role: shownRole,
       name,
       ...(unnamed ? { unnamed: true } : {}),
       ...(element === root ? { root: true } : {}),
+      ...(isClickable ? { clickable: true, ...(shownRole === role ? {} : { selectorRole: role }) } : {}),
+      ...(isNativeInteractive && !labelProxy && guessedName(element) ? { clickable: true } : {}),
       ...(isInteractive && checkName && !labelProxy ? { identityName } : {}),
       ...(labelProxy ? { selectorRole: "label" } : {}),
       ...(isInteractive ? { interactiveElement: labelProxy ?? element } : isFrame ? { frameElement: element } : {}),
       ...(details ? { details } : {}),
       priority: priorityFor({
-        role: headerCandidateSet.has(element) ? "heading" : role,
+        role: headerCandidateSet.has(element) ? "heading" : isClickable && !isHeading ? "clickable" : role,
         interactive: isInteractive,
         primaryLink,
         inActiveOverlay,

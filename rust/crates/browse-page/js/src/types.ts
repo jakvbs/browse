@@ -12,6 +12,7 @@ export type SnapshotEntry = {
   readonly details?: string
   readonly selector?: string
   readonly selectorRole?: string
+  readonly clickable?: boolean
   /** The element is an `<iframe>`/`<frame>`; its document is captured separately and nested under this entry. */
   readonly iframe?: boolean
   /** The capture root, rendered as an entry of its own; its descendants sit at least one level below it. */

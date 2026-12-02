@@ -254,7 +254,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
         }
         None => page.main_frame(),
     };
-    let role = aria_role(&target.role).then(|| target.role.clone());
+    let role = (aria_role(&target.role) || target.clickable).then(|| target.role.clone());
     let name = if role.is_some() { target.name.clone() } else { None };
     let injected = target.selector.contains(" >> ");
     let started = Instant::now();
@@ -343,7 +343,7 @@ async fn resolve_selector(page: &Arc<TabPage>, tab_state: &PageTab, selector: &s
     for (index, part) in parts.iter().enumerate() {
         let last = index == parts.len() - 1;
         let part = normalize_selector(if part.is_empty() { if last { "html" } else { "iframe" } } else { part });
-        let element = wait_query(page, &frame, &part, selector, deadline, options.timeout, Some(tab_state)).await?;
+        let element = wait_query(page, &frame, &part, selector, deadline, options.timeout, Some(tab_state), last && options.act).await?;
         if last {
             return Ok(element);
         }
@@ -368,7 +368,7 @@ pub async fn selector_frame(page: &Arc<TabPage>, selector: &str, timeout: Durati
     let mut frame = page.main_frame();
     for part in &parts[..parts.len() - 1] {
         let part = normalize_selector(if part.is_empty() { "iframe" } else { part });
-        let element = wait_query(page, &frame, &part, selector, deadline, timeout, None).await?;
+        let element = wait_query(page, &frame, &part, selector, deadline, timeout, None, false).await?;
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
         frame = page.content_frame(&element, remaining).await?;
     }
@@ -414,7 +414,17 @@ pub async fn selector_frame_now(page: &Arc<TabPage>, selector: &str) -> Result<O
     Ok(Some((frame, parts.last().cloned().unwrap_or_default())))
 }
 
-async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, deadline: Instant, timeout: Duration, tab_state: Option<&PageTab>) -> Result<Element> {
+async fn wait_query(
+    page: &Arc<TabPage>,
+    frame: &str,
+    part: &str,
+    full: &str,
+    deadline: Instant,
+    timeout: Duration,
+    tab_state: Option<&PageTab>,
+    act: bool,
+) -> Result<Element> {
+    let mut first_clickable_hint: Option<Instant> = None;
     loop {
         page.ensure_no_dialog().await?;
         match page.call_element_result(frame, "query", vec![v(part), v(true)], true).await {
@@ -423,8 +433,17 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
                 if let Some(error) = selector_error(full, &status) {
                     return Err(error);
                 }
+                if act && let Some(grace) = crate::actions::stuck_grace(page) && let Some(hint) = missing_clickable_hint(page, frame, part, tab_state) {
+                    let first = *first_clickable_hint.get_or_insert_with(Instant::now);
+                    if first.elapsed() >= grace {
+                        return Err(missing(format!("No element matches selector {full:?} (waited {} ms): {hint}", first.elapsed().as_millis())));
+                    }
+                } else {
+                    first_clickable_hint = None;
+                }
             }
             Err(error) => {
+                first_clickable_hint = None;
                 let message = error.to_string();
                 if crate::page::is_stale(&error)
                     || message.contains("navigated or re-rendered")
@@ -439,6 +458,9 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
             }
         }
         if Instant::now() >= deadline {
+            if let Some(hint) = missing_clickable_hint(page, frame, part, tab_state) {
+                return Err(missing(format!("No element matches selector {full:?} (waited {} ms): {hint}", timeout.as_millis())));
+            }
             let mut hint = near_misses(page, frame, part, tab_state).await;
             if wants_iframe_hint(*frame == page.main_frame(), full, timeout) {
                 hint += &tokio::time::timeout(Duration::from_secs(2), inside_iframes(page, frame, part)).await.unwrap_or_default();
@@ -478,6 +500,205 @@ async fn inside_iframes(page: &Arc<TabPage>, main: &str, part: &str) -> String {
     // Each is checked to match only its iframe, and a bare `frame` is never one (it would read as entering a frame).
     let places = found.join(" and ");
     format!(".\nIt matches inside {places}, which a selector doesn't enter by itself: chain it as `{first} >> frame >> {part}`, use a ref from snapshot, or snapshot with within: `{first}`")
+}
+
+enum AskedName {
+    Exact(String),
+    Insensitive(String),
+    Regex(regex_lite::Regex, String),
+}
+
+enum MissingTarget {
+    Role { role: String, name: AskedName },
+    Text { text: AskedName },
+}
+
+fn split_selector_parts(selector: &str) -> Vec<&str> {
+    let bytes = selector.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quoted {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quoted = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quoted = Some(b);
+        } else if selector[i..].starts_with(" >> ") {
+            parts.push(&selector[start..i]);
+            i += 4;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&selector[start..]);
+    parts
+}
+
+fn parse_asked_name(source: &str) -> Option<AskedName> {
+    let raw = source.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('/') && let Some(end) = raw.rfind('/') && end > 0 {
+        let pattern = &raw[1..end];
+        let flags = &raw[end + 1..];
+        if flags.chars().all(|c| c.is_ascii_alphabetic()) {
+            let prefix = if flags.contains('i') { "(?i)" } else { "" };
+            let regex = regex_lite::Regex::new(&format!("{prefix}{pattern}")).ok()?;
+            return Some(AskedName::Regex(regex, raw.to_string()));
+        }
+    }
+    let (body, exact) = if let Some(rest) = raw.strip_suffix('s') && (rest.starts_with('"') && rest.ends_with('"') || rest.starts_with('\'') && rest.ends_with('\'')) {
+        (rest, true)
+    } else if let Some(rest) = raw.strip_suffix('i') && (rest.starts_with('"') && rest.ends_with('"') || rest.starts_with('\'') && rest.ends_with('\'')) {
+        (rest, false)
+    } else {
+        (raw, false)
+    };
+    let text = if body.starts_with('"') && body.ends_with('"') && body.len() >= 2 {
+        serde_json::from_str::<String>(body).ok()?
+    } else if body.starts_with('\'') && body.ends_with('\'') && body.len() >= 2 {
+        body[1..body.len() - 1].replace("\\'", "'").replace("\\\\", "\\")
+    } else {
+        body.to_string()
+    };
+    Some(if exact { AskedName::Exact(text) } else { AskedName::Insensitive(text) })
+}
+
+fn parse_missing_target(selector: &str) -> Option<MissingTarget> {
+    let last = split_selector_parts(selector)
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.starts_with("nth=") && !part.starts_with("visible="))
+        .last()?;
+    if let Some(body) = last.strip_prefix("internal:role=").or_else(|| last.strip_prefix("role=")) {
+        let role_len = body.bytes().take_while(|b| b.is_ascii_alphabetic() || *b == b'-').count();
+        if role_len == 0 {
+            return None;
+        }
+        let role = body[..role_len].to_ascii_lowercase();
+        let rest = &body[role_len..];
+        let name_start = rest.find("[name=")? + "[name=".len();
+        let after = &rest[name_start..];
+        // Find the closing `]` outside quotes or regexes.
+        let bytes = after.as_bytes();
+        let mut quoted: Option<u8> = None;
+        let mut in_regex = false;
+        let mut end = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quoted {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quoted = None;
+                }
+            } else if in_regex {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'/' {
+                    in_regex = false;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quoted = Some(b);
+            } else if i == 0 && b == b'/' {
+                in_regex = true;
+            } else if b == b']' {
+                end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let raw_name = &after[..end?];
+        return Some(MissingTarget::Role { role, name: parse_asked_name(raw_name)? });
+    }
+    if let Some(body) = last.strip_prefix("internal:text=").or_else(|| last.strip_prefix("text=")) {
+        return Some(MissingTarget::Text { text: parse_asked_name(body)? });
+    }
+    None
+}
+
+fn normalized_name(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn same_asked_name(asked: &AskedName, candidate: &str) -> bool {
+    match asked {
+        AskedName::Exact(text) => normalized_name(text) == normalized_name(candidate),
+        AskedName::Insensitive(text) => normalized_name(text).to_lowercase() == normalized_name(candidate).to_lowercase(),
+        AskedName::Regex(regex, _) => regex.is_match(candidate),
+    }
+}
+
+fn clickable_hint_from_refs(
+    part: &str,
+    frame: &str,
+    main_frame: &str,
+    tab: browse_core::TabId,
+    main_generation: Option<u64>,
+    refs: &crate::state::RefRegistry,
+) -> Option<String> {
+    let target = parse_missing_target(part)?;
+    if refs.tab != Some(tab) || refs.document != main_generation {
+        return None;
+    }
+    let latest = refs.latest.as_ref()?;
+    let asked = match &target {
+        MissingTarget::Role { name, .. } => name,
+        MissingTarget::Text { text } => text,
+    };
+    let entry = latest.entries.iter().find(|entry| {
+        if !entry.clickable {
+            return false;
+        }
+        let Some(id) = entry.ref_id.as_deref() else { return false };
+        let Some(stored) = refs.selectors.get(id) else { return false };
+        let in_frame = match &stored.frame {
+            None => frame == main_frame,
+            Some((owner, _)) => owner == frame,
+        };
+        if !in_frame {
+            return false;
+        }
+        [entry.identity_name.as_deref(), entry.name.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|name| same_asked_name(asked, name))
+    })?;
+    let id = entry.ref_id.as_deref()?;
+    let shown = match asked {
+        AskedName::Exact(text) | AskedName::Insensitive(text) => format!("{text:?}"),
+        AskedName::Regex(_, source) => source.clone(),
+    };
+    let missing = match &target {
+        MissingTarget::Role { role, .. } => format!("no {role} named {shown}"),
+        MissingTarget::Text { .. } => format!("no text {shown}"),
+    };
+    let trimmed = entry.prefix.trim();
+    let line = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+    Some(format!("{missing}; the snapshot has {line} [ref={id}]: use ref({id:?})"))
+}
+
+fn missing_clickable_hint(page: &Arc<TabPage>, frame: &str, part: &str, tab_state: Option<&PageTab>) -> Option<String> {
+    let tab_state = tab_state?;
+    let main_frame = page.main_frame();
+    let main_generation = page.frame(&main_frame).map(|f| f.generation);
+    let refs = tab_state.refs.lock().unwrap();
+    clickable_hint_from_refs(part, frame, &main_frame, page.tab(), main_generation, &refs)
 }
 
 #[derive(Deserialize)]
@@ -656,5 +877,88 @@ mod tests {
             assert!(lost_frame(&typed), "{raw}");
         }
         assert!(lost_frame(&detached_frame("iframe is gone").context("outer")));
+    }
+
+    #[test]
+    fn clickable_hint_points_missing_get_by_role_at_snapshot_ref() {
+        use crate::snapshot::RenderedEntry;
+        use crate::state::{Baseline, RefRegistry, RefTarget};
+
+        let mut refs = RefRegistry { tab: Some(1), document: Some(7), ..Default::default() };
+        refs.selectors.insert("e3".into(), RefTarget {
+            selector: "#add-shoes".into(),
+            role: "link".into(),
+            name: Some("Add Shoes".into()),
+            clickable: true,
+            frame: None,
+        });
+        refs.selectors.insert("e4".into(), RefTarget {
+            selector: "button.ui-dialog-titlebar-close".into(),
+            role: "button".into(),
+            name: Some("Close".into()),
+            clickable: true,
+            frame: None,
+        });
+        refs.selectors.insert("e5".into(), RefTarget {
+            selector: "#save".into(),
+            role: "button".into(),
+            name: Some("Save".into()),
+            clickable: false,
+            frame: None,
+        });
+        refs.latest = Some(Baseline {
+            tab: 1,
+            document: 7,
+            signature: String::new(),
+            entries: vec![
+                RenderedEntry {
+                    prefix: "- clickable \"Add Shoes\"".into(),
+                    name: Some("Add Shoes".into()),
+                    selector: Some("#add-shoes".into()),
+                    role: Some("link".into()),
+                    identity_name: Some("Add Shoes".into()),
+                    ref_id: Some("e3".into()),
+                    clickable: true,
+                    ..Default::default()
+                },
+                RenderedEntry {
+                    prefix: "  - button \"Close\"".into(),
+                    name: Some("Close".into()),
+                    selector: Some("button.ui-dialog-titlebar-close".into()),
+                    role: Some("button".into()),
+                    identity_name: Some("Close".into()),
+                    ref_id: Some("e4".into()),
+                    clickable: true,
+                    ..Default::default()
+                },
+                RenderedEntry {
+                    prefix: "- button \"Save\"".into(),
+                    name: Some("Save".into()),
+                    selector: Some("#save".into()),
+                    role: Some("button".into()),
+                    identity_name: Some("Save".into()),
+                    ref_id: Some("e5".into()),
+                    clickable: false,
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let hint = clickable_hint_from_refs("internal:role=link[name=\"Add Shoes\"i]", "main", "main", 1, Some(7), &refs).unwrap();
+        assert_eq!(hint, "no link named \"Add Shoes\"; the snapshot has clickable \"Add Shoes\" [ref=e3]: use ref(\"e3\")");
+
+        let hint = clickable_hint_from_refs("role=button[name=\"add shoes\"] >> nth=0", "main", "main", 1, Some(7), &refs).unwrap();
+        assert!(hint.contains("clickable \"Add Shoes\" [ref=e3]"), "{hint}");
+
+        let hint = clickable_hint_from_refs("internal:role=button[name=\"Close\"i]", "main", "main", 1, Some(7), &refs).unwrap();
+        assert_eq!(hint, "no button named \"Close\"; the snapshot has button \"Close\" [ref=e4]: use ref(\"e4\")");
+
+        let hint = clickable_hint_from_refs("internal:text=\"Add Shoes\"i", "main", "main", 1, Some(7), &refs).unwrap();
+        assert_eq!(hint, "no text \"Add Shoes\"; the snapshot has clickable \"Add Shoes\" [ref=e3]: use ref(\"e3\")");
+
+        // Exact case mismatch, non-clickable controls, and unknown names return None.
+        assert_eq!(clickable_hint_from_refs("internal:role=link[name=\"add shoes\"s]", "main", "main", 1, Some(7), &refs), None);
+        assert_eq!(clickable_hint_from_refs("internal:role=button[name=\"Save\"i]", "main", "main", 1, Some(7), &refs), None);
+        assert_eq!(clickable_hint_from_refs("internal:role=link[name=\"Remove\"i]", "main", "main", 1, Some(7), &refs), None);
     }
 }

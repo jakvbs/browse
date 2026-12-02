@@ -52,6 +52,9 @@ pub struct Entry {
     pub details: Option<String>,
     pub selector: Option<String>,
     pub selector_role: Option<String>,
+    /// True when getByRole cannot find the element by its shown role and name (href-less clickable or icon-named close).
+    #[serde(default)]
+    pub clickable: bool,
     #[serde(default)]
     pub iframe: bool,
     #[serde(default)]
@@ -76,12 +79,15 @@ pub struct Capture {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RenderedEntry {
     pub prefix: String,
+    /// Shown name before escaping (None when unnamed).
+    pub name: Option<String>,
     pub details: Option<String>,
     pub selector: Option<String>,
     pub role: Option<String>,
     pub identity_name: Option<String>,
     pub ref_id: Option<String>,
     pub frame_key: Option<String>,
+    pub clickable: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -256,12 +262,14 @@ fn render_capture(capture: &Capture) -> RenderedCapture {
             } else {
                 format!("{}- {} \"{}\"", "  ".repeat(*depth as usize), entry.role, escape_name(&entry.name))
             },
+            name: (!entry.unnamed).then(|| entry.name.clone()),
             details: entry.details.clone(),
             selector: entry.selector.clone(),
             role: entry.selector.as_ref().map(|_| entry.selector_role.clone().unwrap_or_else(|| entry.role.clone())),
             identity_name: entry.identity_name.clone(),
             ref_id: None,
             frame_key: None,
+            clickable: entry.clickable,
         })
         .collect();
     RenderedCapture { entries, depths }
@@ -607,15 +615,25 @@ struct Scope {
     signature: Value,
     /// The frame of a ref root and its generation, so refs registered under it stay bound to that document.
     owner_generation: u64,
-    /// A ref root: its id, captured from the element the ref resolves to.
+    /// A ref root: its id and clickable flag, captured from the element the ref resolves to.
     ref_root: Option<String>,
+    ref_clickable: bool,
 }
 
 async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<Scope> {
     let main = page.main_frame();
     let main_generation = page.frame(&main).map(|f| f.generation).unwrap_or(0);
     let Some(within) = options.within.as_ref().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()) else {
-        return Ok(Scope { frame: main, follows_main: true, settings_root: None, report_fallback: false, signature: json!({ "kind": "page" }), owner_generation: main_generation, ref_root: None });
+        return Ok(Scope {
+            frame: main,
+            follows_main: true,
+            settings_root: None,
+            report_fallback: false,
+            signature: json!({ "kind": "page" }),
+            owner_generation: main_generation,
+            ref_root: None,
+            ref_clickable: false,
+        });
     };
     if target::is_compact_ref(&within) {
         let id = within.strip_prefix('@').unwrap_or(&within).to_string();
@@ -642,6 +660,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
             signature: json!({ "kind": "ref", "selector": target.selector, "role": target.role, "name": target.name }),
             owner_generation: generation,
             ref_root: Some(id),
+            ref_clickable: target.clickable,
         });
     }
     if target::parse_aria_ref(&within).is_some() {
@@ -653,7 +672,16 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         let generation = page.frame(&frame).map(|f| f.generation).unwrap_or(0);
         let rest = rest.trim().to_string();
         let root = if rest.is_empty() || rest == "html" || rest == "body" { None } else { Some((target::normalize_selector(&rest), None, None)) };
-        return Ok(Scope { report_fallback: root.is_some(), settings_root: root, frame, follows_main: false, signature: json!({ "kind": "selector", "selector": within }), owner_generation: generation, ref_root: None });
+        return Ok(Scope {
+            report_fallback: root.is_some(),
+            settings_root: root,
+            frame,
+            follows_main: false,
+            signature: json!({ "kind": "selector", "selector": within }),
+            owner_generation: generation,
+            ref_root: None,
+            ref_clickable: false,
+        });
     }
     Ok(Scope {
         frame: main,
@@ -663,6 +691,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         signature: json!({ "kind": "selector", "selector": within }),
         owner_generation: main_generation,
         ref_root: None,
+        ref_clickable: false,
     })
 }
 
@@ -695,7 +724,7 @@ async fn capture_main(
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
                 (Some(id), Some((selector, role, name))) => {
-                    let checked_role = role.as_deref().filter(|r| target::aria_role(r)).map(str::to_string);
+                    let checked_role = role.as_deref().filter(|r| target::aria_role(r) || scope.ref_clickable).map(str::to_string);
                     let checked_name = if checked_role.is_some() { name.clone() } else { None };
                     let mut unrooted = settings.clone();
                     unrooted.root_selector = None;
@@ -1055,12 +1084,21 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                 Some(key) => frame_objects.get(key).cloned(),
                 None => root_owner.clone(),
             };
-            // As target::resolve_ref checks it: role and name only for roles getByRole knows.
-            let checked_role = target::aria_role(role).then(|| role.clone());
+            // As target::resolve_ref checks it: ARIA roles plus clickables (checked by their own tag role and name).
+            let checked_role = (target::aria_role(role) || entry.clickable).then(|| role.clone());
             let checked_name = if checked_role.is_some() { entry.identity_name.clone() } else { None };
             let frame = owner.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| main_frame.clone());
             remember.entry(frame).or_default().push(json!({ "id": id, "role": checked_role, "name": checked_name, "selector": selector }));
-            refs.selectors.insert(id.clone(), RefTarget { selector: selector.clone(), role: role.clone(), name: entry.identity_name.clone(), frame: owner });
+            refs.selectors.insert(
+                id.clone(),
+                RefTarget {
+                    selector: selector.clone(),
+                    role: role.clone(),
+                    name: entry.identity_name.clone(),
+                    clickable: entry.clickable,
+                    frame: owner,
+                },
+            );
         }
         refs.tab = Some(page.tab());
         refs.document = Some(document);
@@ -1662,7 +1700,7 @@ mod tests {
     }
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
-        let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
+        let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None, ref_clickable: false };
         let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
@@ -1713,5 +1751,30 @@ mod tests {
             assert!(page.wait_until(Duration::from_millis(200), Duration::from_millis(5), |p| p.frame("top").map(|f| f.generation) == Some(4)).await);
             assert_eq!(*page.hidden_wake_attempted.lock().unwrap(), Some(2));
         }
+    }
+
+    #[test]
+    fn clickable_and_icon_close_render_with_selector_roles() {
+        let capture: Capture = serde_json::from_value(json!({
+            "entries": [
+                { "depth": 0, "role": "dialog", "name": "Edit Shoes", "root": true, "key": "s1", "priority": -1 },
+                { "depth": 1, "parentKeys": ["s1"], "role": "button", "name": "Close", "identityName": "Close", "selector": "button.ui-dialog-titlebar-close", "clickable": true, "priority": 1 },
+                { "depth": 1, "parentKeys": ["s1"], "role": "clickable", "name": "Saucony Guide 19", "identityName": "Saucony Guide 19", "selector": "a.edit", "selectorRole": "link", "clickable": true, "priority": 1 },
+                { "depth": 1, "parentKeys": ["s1"], "role": "clickable", "name": "Give kudos", "identityName": "Give kudos", "selector": "main > span:nth-of-type(1)", "selectorRole": "span", "clickable": true, "priority": 1 }
+            ],
+            "truncated": false
+        }))
+        .unwrap();
+
+        let rendered = render_capture(&capture);
+        assert_eq!(rendered.entries[1].prefix, "  - button \"Close\"");
+        assert!(rendered.entries[1].clickable);
+        assert_eq!(rendered.entries[1].role.as_deref(), Some("button"));
+        assert_eq!(rendered.entries[2].prefix, "  - clickable \"Saucony Guide 19\"");
+        assert!(rendered.entries[2].clickable);
+        assert_eq!(rendered.entries[2].role.as_deref(), Some("link"));
+        assert_eq!(rendered.entries[3].prefix, "  - clickable \"Give kudos\"");
+        assert!(rendered.entries[3].clickable);
+        assert_eq!(rendered.entries[3].role.as_deref(), Some("span"));
     }
 }

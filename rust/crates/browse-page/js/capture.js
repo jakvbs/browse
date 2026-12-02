@@ -156,6 +156,13 @@ const naming = (() => {
     if (ariaPlaceholder)
       return normalize(ariaPlaceholder);
     return "";
+  }, closeClass = /^(ui-icon-closethick|ui-icon-close)$|(^|[-_])close($|[-_])/i, guessedNames = new WeakSet, iconName = (element) => {
+    if (!element.matches("button, a, [role='button'], input[type='button']"))
+      return "";
+    return [element, ...Array.from(element.querySelectorAll("span, i, svg")).slice(0, 4)].some((part) => Array.from(part.classList ?? []).some((name) => closeClass.test(name))) ? "Close" : "";
+  }, guessedName = (element) => {
+    accessibleName(element);
+    return guessedNames.has(element);
   }, accessibleNameCache = new WeakMap, accessibleName = (element) => {
     const cached = accessibleNameCache.get(element);
     if (cached !== void 0)
@@ -169,6 +176,11 @@ const naming = (() => {
     else {
       const alt = element.getAttribute("alt"), label = element instanceof HTMLButtonElement ? element.labels?.[0] : void 0, raw = alt || safeText(element) || (label ? safeText(label) : "") || titleName(element) || element.querySelector?.("[aria-label]")?.getAttribute("aria-label") || element.querySelector?.("svg title")?.textContent || "";
       result = normalize(raw);
+      if (!result) {
+        result = iconName(element);
+        if (result)
+          guessedNames.add(element);
+      }
     }
     accessibleNameCache.set(element, result);
     return result;
@@ -236,6 +248,7 @@ const naming = (() => {
     safeText,
     authorAccessibleName,
     accessibleName,
+    guessedName,
     roleFor,
     identityNameFor: (element, role) => nameFromAuthorOnlyRoles.has(role) ? authorAccessibleName(element) : accessibleName(element)
   };
@@ -255,6 +268,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     labelledName,
     safeText,
     accessibleName,
+    guessedName,
     roleFor,
     identityNameFor
   } = naming, isRowCell = (child) => {
@@ -924,7 +938,82 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     const role = roleAttr(element);
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role));
-  }, isLinkElement = (element) => roleFor(element) === "link", structuralKeys = new WeakMap;
+  }, isLinkElement = (element) => roleFor(element) === "link", clickables = new Set;
+  {
+    const found = [], cursorOnly = new Set;
+    let visited = 0;
+    const skippedTags = new Set(["script", "style", "template", "noscript", "head", "label", "option", "optgroup", "br", "hr"]), visit = (node, parentCursor) => {
+      for (let child = node.firstElementChild;child; child = child.nextElementSibling) {
+        if (++visited > 20000)
+          return;
+        const local = child.localName;
+        if (skippedTags.has(local) || frameTags.has(local))
+          continue;
+        const style = styleOf(child);
+        if (style.display === "none")
+          continue;
+        if (isInteractiveElement(child))
+          continue;
+        const cursor = style.cursor, tabindex = child.getAttribute("tabindex"), pointerStart = cursor === "pointer" && parentCursor !== "pointer", focusable = tabindex !== null && Number(tabindex) >= 0, onclick = child.hasAttribute("onclick"), link = local === "a" && !(child.hasAttribute("name") && !child.hasAttribute("class"));
+        if (onclick || link || focusable || pointerStart) {
+          found.push(child);
+          if (!onclick && !link)
+            cursorOnly.add(child);
+        }
+        if (local === "svg")
+          continue;
+        if (child.shadowRoot)
+          visit(child.shadowRoot, cursor);
+        if (child.firstElementChild)
+          visit(child, cursor);
+      }
+    };
+    if (root.shadowRoot)
+      visit(root.shadowRoot, styleOf(root).cursor);
+    visit(root, styleOf(root).cursor);
+    const expanded = found.flatMap((element) => {
+      if (!cursorOnly.has(element))
+        return [element];
+      const items = element instanceof HTMLTableElement || element instanceof HTMLTableSectionElement ? Array.from(element.rows) : element instanceof HTMLUListElement || element instanceof HTMLOListElement ? Array.from(element.children).filter((child) => child.localName === "li") : [];
+      if (items.length === 0)
+        return [element];
+      for (const item of items)
+        cursorOnly.add(item);
+      return items;
+    }), qualified = new Set([...new Set(expanded)].filter((element) => {
+      if (element === root || element === document.body || element === document.documentElement)
+        return !1;
+      if (!isVisible(element) || element.closest("[aria-hidden='true']") || !accessibleName(element))
+        return !1;
+      if (cursorOnly.has(element) && safeText(element).length > 200)
+        return !1;
+      return !Array.from(element.querySelectorAll(controlSelector)).some(isVisible);
+    })), outer = new Set;
+    for (const element of qualified)
+      for (let node = parentElementOrHost(element);node && node !== root; node = parentElementOrHost(node))
+        if (qualified.has(node))
+          outer.add(node);
+    for (const element of qualified)
+      if (!outer.has(element))
+        clickables.add(element);
+  }
+  const clickableRole = (element, role) => {
+    switch (role) {
+      case "heading":
+      case "row":
+      case "cell":
+      case "gridcell":
+      case "columnheader":
+      case "rowheader":
+        return role;
+      case "listitem":
+        return labelledName(element) ? role : void 0;
+      case "img":
+        return element.getAttribute("alt") || labelledName(element) ? role : void 0;
+      default:
+        return;
+    }
+  }, structuralKeys = new WeakMap;
   let nextStructuralKey = 1;
   const structuralKey = (element) => {
     const existing = structuralKeys.get(element);
@@ -1002,6 +1091,9 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const parentInteractive = element.closest?.("a[href], button, [role='button'], [role='option'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox']");
     if (parentInteractive && containsFlat(root, parentInteractive) && isVisible(parentInteractive))
       return !0;
+    for (let node = element.parentElement;node && node !== root; node = node.parentElement)
+      if (clickables.has(node))
+        return !0;
     const headingText = accessibleName(element);
     if (!headingText)
       return !1;
@@ -1188,13 +1280,13 @@ return ((rootOrSettings, locatorSettings, naming) => {
           lastHeadingLevel = ownLevel;
       } else
         headingDepthCache.set(child, lastHeadingLevel);
-      if (isCandidateElement(child))
+      if (isCandidateElement(child) || clickables.has(child))
         yield child;
       if (collapsedNavigation.has(child))
         return;
       yield* visitChildren(child);
     }
-    if (isCandidateElement(scope))
+    if (isCandidateElement(scope) || clickables.has(scope))
       yield scope;
     yield* visitChildren(scope);
   }
@@ -1242,10 +1334,10 @@ return ((rootOrSettings, locatorSettings, naming) => {
       continue;
     if (role === "option" && element.querySelector?.("a[href], button"))
       continue;
-    const isInteractive = !isFrame && isInteractiveElement(element);
+    const isNativeInteractive = !isFrame && isInteractiveElement(element), isClickable = !isFrame && !isNativeInteractive && clickables.has(element), isInteractive = isNativeInteractive || isClickable;
     if (isHeading && !isInteractive && isRedundantHeadingForLink(element))
       continue;
-    const isSafetyText = role === "alert" || role === "status" || role === "alertdialog", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
+    const isSafetyText = role === "alert" || role === "status" || role === "alertdialog", isParagraph = element.localName === "p", isStructural = isFrame || !isNativeInteractive && isStructuralElement(element);
     if (settings.interactive) {
       if (!isInteractive && !isSafetyText && !isFrame)
         continue;
@@ -1254,11 +1346,11 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (isStructural) {
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel"))
         continue;
-      if (role === "listitem" && isRedundantListItem(element))
+      if (role === "listitem" && !isClickable && isRedundantListItem(element))
         continue;
       if (role === "table" && isLayoutTable(element))
         continue;
-      if (role === "row") {
+      if (role === "row" && !isClickable) {
         const parentTable = element.closest?.("table, [role='table']") ?? null;
         if (parentTable ? isLayoutTable(parentTable) || hasNestedTable(parentTable) && Boolean(element.querySelector?.("table, [role='table']")) : Boolean(element.querySelector?.("table, [role='table']")))
           continue;
@@ -1287,22 +1379,24 @@ return ((rootOrSettings, locatorSettings, naming) => {
       if (styleOf(element).opacity !== "0")
         return;
       return document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) === element ? void 0 : label;
-    })(), checkName = identityName !== "" || interactiveRoles.has(role) || role === "listbox";
+    })(), checkName = identityName !== "" || interactiveRoles.has(role) || role === "listbox", shownRole = isClickable ? clickableRole(element, role) ?? "clickable" : role;
     if (add({
       depth: baseDepth + parentKeys.length,
       baseDepth: settings.interactive ? 0 : baseDepth,
       ...isStructural ? { key: structuralKey(element) } : {},
       ...parentKeys.length > 0 ? { parentKeys } : {},
-      role,
+      role: shownRole,
       name,
       ...unnamed ? { unnamed: !0 } : {},
       ...element === root ? { root: !0 } : {},
+      ...isClickable ? { clickable: !0, ...shownRole === role ? {} : { selectorRole: role } } : {},
+      ...isNativeInteractive && !labelProxy && guessedName(element) ? { clickable: !0 } : {},
       ...isInteractive && checkName && !labelProxy ? { identityName } : {},
       ...labelProxy ? { selectorRole: "label" } : {},
       ...isInteractive ? { interactiveElement: labelProxy ?? element } : isFrame ? { frameElement: element } : {},
       ...details ? { details } : {},
       priority: priorityFor({
-        role: headerCandidateSet.has(element) ? "heading" : role,
+        role: headerCandidateSet.has(element) ? "heading" : isClickable && !isHeading ? "clickable" : role,
         interactive: isInteractive,
         primaryLink,
         inActiveOverlay,

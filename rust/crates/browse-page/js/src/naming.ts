@@ -173,6 +173,17 @@ export const snapshotNamingInBrowser = () => {
     if (ariaPlaceholder) return normalize(ariaPlaceholder)
     return ""
   }
+  const closeClass = /^(ui-icon-closethick|ui-icon-close)$|(^|[-_])close($|[-_])/i
+  const guessedNames = new WeakSet<Element>()
+  const iconName = (element: Element): string => {
+    if (!element.matches("button, a, [role='button'], input[type='button']")) return ""
+    return [element, ...Array.from(element.querySelectorAll("span, i, svg")).slice(0, 4)]
+      .some((part) => Array.from(part.classList ?? []).some((name) => closeClass.test(name))) ? "Close" : ""
+  }
+  const guessedName = (element: Element): boolean => {
+    accessibleName(element)
+    return guessedNames.has(element)
+  }
   const accessibleNameCache = new WeakMap<Element, string>()
   const accessibleName = (element: Element): string => {
     const cached = accessibleNameCache.get(element)
@@ -191,6 +202,10 @@ export const snapshotNamingInBrowser = () => {
         element.querySelector?.("svg title")?.textContent ||
         ""
       result = normalize(raw)
+      if (!result) {
+        result = iconName(element)
+        if (result) guessedNames.add(element)
+      }
     }
     accessibleNameCache.set(element, result)
     return result
@@ -241,6 +256,7 @@ export const snapshotNamingInBrowser = () => {
     safeText,
     authorAccessibleName,
     accessibleName,
+    guessedName,
     roleFor,
     identityNameFor,
   }

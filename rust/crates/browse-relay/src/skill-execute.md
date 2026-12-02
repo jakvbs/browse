@@ -10,7 +10,7 @@
 
 ## Inspect, act, and verify
 
-- **Snapshot first.** Call `await snapshot()` before acting; prefer refs (`await ref("e12").click()`), then accessible locators (`page.getByRole(...)`, `getByLabel(...)`), then CSS. Re-snapshot after the page changes.
+- **Snapshot first.** Call `await snapshot()` before acting; prefer refs (`await ref("e12").click()`; a `clickable` line has no role `getByRole` can find, only its ref), then accessible locators (`page.getByRole(...)`, `getByLabel(...)`), then CSS. Re-snapshot after the page changes.
 - **Use real input.** `ref()` and locator actions (`click`, `fill`, `type`, `press`, `selectOption`, `hover`, `dragTo`) and `browse.<tool>()` drive the browser's real mouse and keyboard. Avoid `page.evaluate` JS clicks or synthetic events when a normal call fits—they bypass the UI and are easier for sites to flag.
 - **Batch dependent steps.** Keep dependent steps in one `execute` while transient UI is open.
 - **Verify each step.** Re-read after meaningful actions with `page.url()`, a heading, or a fresh `snapshot()`. A returned click or acknowledged handoff isn't proof it worked.

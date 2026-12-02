@@ -153,6 +153,13 @@
     if (ariaPlaceholder)
       return normalize(ariaPlaceholder);
     return "";
+  }, closeClass = /^(ui-icon-closethick|ui-icon-close)$|(^|[-_])close($|[-_])/i, guessedNames = new WeakSet, iconName = (element) => {
+    if (!element.matches("button, a, [role='button'], input[type='button']"))
+      return "";
+    return [element, ...Array.from(element.querySelectorAll("span, i, svg")).slice(0, 4)].some((part) => Array.from(part.classList ?? []).some((name) => closeClass.test(name))) ? "Close" : "";
+  }, guessedName = (element) => {
+    accessibleName(element);
+    return guessedNames.has(element);
   }, accessibleNameCache = new WeakMap, accessibleName = (element) => {
     const cached = accessibleNameCache.get(element);
     if (cached !== void 0)
@@ -166,6 +173,11 @@
     else {
       const alt = element.getAttribute("alt"), label = element instanceof HTMLButtonElement ? element.labels?.[0] : void 0, raw = alt || safeText(element) || (label ? safeText(label) : "") || titleName(element) || element.querySelector?.("[aria-label]")?.getAttribute("aria-label") || element.querySelector?.("svg title")?.textContent || "";
       result = normalize(raw);
+      if (!result) {
+        result = iconName(element);
+        if (result)
+          guessedNames.add(element);
+      }
     }
     accessibleNameCache.set(element, result);
     return result;
@@ -233,6 +245,7 @@
     safeText,
     authorAccessibleName,
     accessibleName,
+    guessedName,
     roleFor,
     identityNameFor: (element, role) => nameFromAuthorOnlyRoles.has(role) ? authorAccessibleName(element) : accessibleName(element)
   };
