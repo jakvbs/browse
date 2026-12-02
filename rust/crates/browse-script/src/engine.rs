@@ -41,6 +41,7 @@ pub const GLOBALS: &[&str] = &[
     "webmcp",
     "fillInput",
     "fillInputs",
+    "fillForm",
 ];
 
 /// Base runtime holding limits, translation policy and the precompiled `browse-prelude.js` boot module.

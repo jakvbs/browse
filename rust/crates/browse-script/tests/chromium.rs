@@ -489,3 +489,96 @@ async fn report_watch_scripts_run_unchanged() {
     let value = h.value(&script).await;
     assert_eq!(value["pages"][0]["text"], "first page text", "{value}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_form_in_modal_dialog_reads_back_and_respects_submit() {
+    let h = harness!();
+    let url = h.server.page(
+        "/shoes-modal",
+        r###"<!doctype html><html><head><title>Gear</title></head><body>
+<main>
+  <h1>My Gear</h1>
+  <button id="bg-save" onclick="document.body.dataset.bg = 'clicked'">Save</button>
+</main>
+<dialog id="dlg" aria-label="Add Shoes">
+  <h2>Add Shoes</h2>
+  <label>Brand
+    <select id="brand">
+      <option value="">Select</option>
+      <option value="saucony">Saucony</option>
+      <option value="hoka">Hoka</option>
+    </select>
+  </label>
+  <label>Model <input id="model" disabled></label>
+  <label>Nickname <input id="nick" maxlength="12"></label>
+  <label>Notes <textarea id="notes"></textarea></label>
+  <label><input type="checkbox" id="run"> Run</label>
+  <label><input type="checkbox" id="trail"> Trail Run</label>
+  <fieldset><legend>Speed</legend>
+    <label><input type="radio" name="speed" value="fast"> Fast</label>
+    <label><input type="radio" name="speed" value="easy"> Easy</label>
+  </fieldset>
+  <button id="submit-btn" type="button" onclick="document.body.dataset.submitted = JSON.stringify({ brand: brand.value, model: model.value, nick: nick.value, notes: notes.value, run: run.checked, fast: document.querySelector('input[value=fast]').checked }); dlg.close()">Save</button>
+</dialog>
+<script>
+const dlg = document.getElementById("dlg")
+dlg.showModal()
+// Model unlocks only when Brand is chosen by keyboard (Tab/keyup), matching the tricky form fixture.
+const brand = document.getElementById("brand")
+const model = document.getElementById("model")
+brand.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && brand.value) model.disabled = false
+})
+</script>
+</body></html>"###,
+    );
+
+    // 1) Without submit: fills text, textarea, select (with keyboard fallback to enable Model), checkbox, radio; reads back; NEVER submits.
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+return await fillForm({{
+  Brand: "Saucony",
+  Model: "Endorphin",
+  Nickname: "Race day",
+  Notes: "Carbon plate",
+  Run: true,
+  Fast: true,
+}}, {{ enableTimeoutMs: 250 }});
+"###
+        ))
+        .await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["submitted"], false, "{result}");
+    assert_eq!(result["fields"][0]["path"], "keyboard", "{result}");
+    assert_eq!(result["fields"][1]["actual"], "Endorphin", "{result}");
+    assert_eq!(result["fields"][2]["actual"], "Race day", "{result}");
+    assert_eq!(result["fields"][3]["actual"], "Carbon plate", "{result}");
+    assert_eq!(result["fields"][4]["actual"], true, "{result}");
+    assert_eq!(result["fields"][5]["actual"], true, "{result}");
+    assert_eq!(h.value("await page.evaluate(() => document.body.dataset.submitted ?? null)").await, Value::Null);
+
+    // 2) With maxlength mismatch and submit set: refuses to submit.
+    let mismatch = h
+        .value(r###"return await fillForm({ Nickname: "Way too long nickname" }, { submit: "Save" })"###)
+        .await;
+    assert_eq!(mismatch["ok"], false, "{mismatch}");
+    assert_eq!(mismatch["submitted"], false, "{mismatch}");
+    assert_eq!(mismatch["submit"]["clicked"], false, "{mismatch}");
+    assert_eq!(mismatch["fields"][0]["actual"], "Way too long", "{mismatch}");
+    assert_eq!(h.value("await page.evaluate(() => document.body.dataset.submitted ?? null)").await, Value::Null);
+
+    // 3) With valid values and explicit submit: clicks ONLY the modal's "Save" button (not the background page's).
+    let submitted = h
+        .value(r###"return await fillForm({ Nickname: "Tempo" }, { submit: "Save" })"###)
+        .await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    assert_eq!(submitted["submitted"], true, "{submitted}");
+    assert_eq!(submitted["submit"]["clicked"], true, "{submitted}");
+    let state = h.value("await page.evaluate(() => ({ submitted: JSON.parse(document.body.dataset.submitted || 'null'), bg: document.body.dataset.bg || null }))").await;
+    assert_eq!(state["submitted"]["nick"], "Tempo", "{state}");
+    assert_eq!(state["submitted"]["brand"], "saucony", "{state}");
+    assert_eq!(state["submitted"]["fast"], true, "{state}");
+    assert_eq!(state["bg"], Value::Null, "background Save must not be clicked");
+}

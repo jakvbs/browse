@@ -935,6 +935,302 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     return tool("fill", (page instanceof Page ? page : defaultPage)._args({ fields: list, force: options.force }))
   }
 
+  // fillForm: finds form controls by their labels (or refs) in a fresh snapshot (scoped to any open modal dialog),
+  // fills text inputs, textareas, selects, checkboxes and radios, reads every value back and verifies it stuck,
+  // never presses Escape, and never submits unless `{ submit: "Button name" }` is explicitly given and all fields match.
+  const fillFormFieldRoles = new Set(["textbox", "searchbox", "spinbutton", "combobox", "listbox", "checkbox", "radio", "switch"])
+  const fillFormRefPattern = /^@?e\d+$/i
+  const fillFormLinePattern = /^\s*-\s+([a-zA-Z0-9_-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s+\[ref=(e\d+)(?:\s.*)?\]\s*$/
+  const fillFormNormalize = (text) => String(text).replace(/\s+/g, " ").trim().toLowerCase()
+  const fillFormDescribe = (candidate) => `${candidate.role} "${candidate.name}"`
+  const fillFormErrorText = (error) => String(error instanceof Error ? error.message : error).split("\n")[0] || ""
+  function parseSnapshotCandidates(text) {
+    const candidates = []
+    for (const line of String(text || "").split("\n")) {
+      const match = fillFormLinePattern.exec(line)
+      if (!match) continue
+      let name = ""
+      if (match[2] !== undefined) {
+        try { name = JSON.parse(`"${match[2]}"`) } catch { name = match[2] }
+      }
+      candidates.push({ id: match[3], role: match[1], name })
+    }
+    return candidates
+  }
+  function fillFormEntries(fields) {
+    if (!fields || typeof fields !== "object") throw new Error("fillForm: fields must be an object or an array of { label, value }")
+    const entries = Array.isArray(fields)
+      ? fields
+      : Object.entries(fields).map(([label, value]) => ({ label, value }))
+    for (const entry of entries) {
+      if (!entry || typeof entry.label !== "string" || entry.label.trim() === "") {
+        throw new Error("fillForm: every field needs a non-empty label")
+      }
+      if (typeof entry.value !== "string" && typeof entry.value !== "boolean") {
+        throw new Error(`fillForm: the value for "${entry.label}" must be a string (text or select option) or a boolean (checkbox or radio)`)
+      }
+    }
+    if (entries.length === 0) throw new Error("fillForm: no fields given")
+    return entries
+  }
+  function matchFormLabel(label, candidates) {
+    const wanted = fillFormNormalize(label)
+    const tiers = [
+      candidates.filter((c) => fillFormNormalize(c.name) === wanted),
+      candidates.filter((c) => fillFormNormalize(c.name).startsWith(wanted)),
+      candidates.filter((c) => fillFormNormalize(c.name).includes(wanted)),
+    ]
+    for (const tier of tiers) {
+      if (tier.length === 1) return tier[0]
+      if (tier.length > 1) return `"${label}" matches ${tier.length} controls (${tier.map(fillFormDescribe).join(", ")}); use a fuller label or a ref`
+    }
+    return `no control labelled "${label}"`
+  }
+  async function fillForm(input, options = {}) {
+    const entries = fillFormEntries(input)
+    const enableTimeoutMs = Math.max(0, options.enableTimeoutMs ?? 1500)
+    const actionTimeoutMs = Math.max(1, options.actionTimeoutMs ?? 10000)
+    const readTimeoutMs = 2000
+    const pollMs = 50
+    const submitName = options.submit
+    if (submitName !== undefined && (typeof submitName !== "string" || submitName.trim() === "")) {
+      throw new Error("fillForm: submit must be the submit button's name")
+    }
+    const targetPage = options.page instanceof Page ? options.page : defaultPage
+    const refOn = (id) => new Locator(targetPage, undefined, id)
+    const within = options.within instanceof Locator ? (options.within._ref || options.within._selector) : options.within
+
+    // Resolve every label (and the submit button) before touching anything, so a typo fills nothing.
+    const seen = await snapshotFn(clean({
+      page: targetPage,
+      interactive: true,
+      maxItems: 200,
+      within,
+      scope: options.scope,
+    }))
+    const seenText = typeof seen === "string" ? seen : String(seen ?? "")
+    const dialogScope = /^scoped to (the open dialog[^;]*?)(?: \([^)]*\))?;/m.exec(seenText)?.[1]
+    const candidates = parseSnapshotCandidates(seenText)
+    const controls = candidates.filter((c) => fillFormFieldRoles.has(c.role))
+    const problems = []
+    const fields = []
+    const used = new Map()
+    for (const entry of entries) {
+      const trimmed = entry.label.trim()
+      const byRef = fillFormRefPattern.test(trimmed)
+        ? candidates.find((c) => c.id === trimmed.replace(/^@/, "").toLowerCase())
+        : undefined
+      const match = byRef ?? matchFormLabel(entry.label, controls)
+      if (typeof match === "string") {
+        problems.push(match)
+        continue
+      }
+      const previous = used.get(match.id)
+      if (previous !== undefined) {
+        problems.push(`"${entry.label}" and "${previous}" both resolve to ${fillFormDescribe(match)}`)
+        continue
+      }
+      used.set(match.id, entry.label)
+      fields.push({ label: entry.label, value: entry.value, candidate: match, locator: refOn(match.id) })
+    }
+    let submitButton
+    if (submitName !== undefined) {
+      const button = matchFormLabel(submitName, candidates.filter((c) => c.role === "button"))
+      if (typeof button === "string") problems.push(`submit: ${button.replace("no control labelled", "no button named")}`)
+      else submitButton = button
+    }
+    if (problems.length > 0) {
+      const available = controls.map((c) => `${fillFormDescribe(c)} [ref=${c.id}]`).join(", ") || "none"
+      const scope = dialogScope ? ` (scoped to ${dialogScope}; pass scope: "page" to look behind it)` : ""
+      throw new Error(`fillForm filled nothing: ${problems.join("; ")}. Controls in scope${scope}: ${available}`)
+    }
+
+    const controlKind = (locator) => locator.evaluate((el) => {
+      const t = el instanceof HTMLLabelElement && el.control ? el.control : el
+      if (t instanceof HTMLSelectElement) return "select"
+      if (t instanceof HTMLInputElement && t.type === "radio") return "radio"
+      if (t instanceof HTMLInputElement && t.type === "checkbox") return "checkbox"
+      if (t instanceof HTMLInputElement && t.type === "password") return "password"
+      const role = t.getAttribute && t.getAttribute("role")
+      if (role === "radio") return "radio"
+      if (role === "checkbox" || role === "switch") return "checkbox"
+      return "text"
+    }, undefined, { timeout: readTimeoutMs })
+
+    const waitUntilUsable = async (locator, timeoutMs) => {
+      const started = Date.now()
+      for (;;) {
+        const remaining = Math.max(50, timeoutMs - (Date.now() - started))
+        let state = { visible: false, enabled: false }
+        try {
+          state = await locator.evaluate((el) => {
+            const t = el instanceof HTMLLabelElement && el.control ? el.control : el
+            const r = el.getBoundingClientRect()
+            const s = getComputedStyle(el)
+            const visible = r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"
+            const disabled = !!t.disabled || (t.getAttribute && t.getAttribute("aria-disabled") === "true") || (typeof t.matches === "function" && t.matches(":disabled"))
+            return { visible, enabled: !disabled }
+          }, undefined, { timeout: Math.min(200, remaining) })
+        } catch {
+          state = { visible: false, enabled: false }
+        }
+        const waitedMs = Date.now() - started
+        if (state && state.visible && state.enabled) return { usable: true, waitedMs, state: "usable" }
+        if (waitedMs >= timeoutMs) return { usable: false, waitedMs, state: state && state.visible ? "disabled" : "hidden" }
+        await sleep(pollMs)
+      }
+    }
+
+    const findOption = (locator, wanted) => locator.evaluate((el, text) => {
+      const select = el instanceof HTMLLabelElement && el.control ? el.control : el
+      const options = Array.from(select.options || []).map((o) => ({ label: (o.label || o.textContent || "").trim(), value: o.value }))
+      const loose = (v) => v.replace(/\s+/g, " ").trim().toLowerCase()
+      const found = options.find((o) => o.label === text || o.value === text)
+        || options.find((o) => loose(o.label) === loose(text) || loose(o.value) === loose(text))
+      if (found) return found
+      const needle = loose(text).slice(0, 3)
+      const near = needle ? options.filter((o) => loose(o.label).includes(needle)).slice(0, 5).map((o) => o.label) : []
+      return `no option "${text}" among ${options.length} options${near.length ? ` (similar: ${near.join(", ")})` : ""}`
+    }, wanted, { timeout: readTimeoutMs })
+
+    const readValue = (field) => {
+      if (field.kind === "checkbox" || field.kind === "radio") {
+        return field.locator.evaluate((el) => {
+          const t = el instanceof HTMLLabelElement && el.control ? el.control : el
+          return t.checked !== undefined && t.type !== undefined ? !!t.checked : t.getAttribute("aria-checked") === "true"
+        }, undefined, { timeout: readTimeoutMs })
+      }
+      if (field.kind === "select") {
+        return field.locator.evaluate((el) => {
+          const t = el instanceof HTMLLabelElement && el.control ? el.control : el
+          const opt = t.selectedOptions && t.selectedOptions[0]
+          return opt ? (opt.label || opt.textContent || "").trim() : ""
+        }, undefined, { timeout: readTimeoutMs })
+      }
+      return field.locator.evaluate((el) => {
+        const t = el instanceof HTMLLabelElement && el.control ? el.control : el
+        if ("value" in t) return t.value
+        if (t.isContentEditable) return t.textContent ?? ""
+        throw new Error("Not an <input>, <textarea> or <select> element")
+      }, undefined, { timeout: readTimeoutMs })
+    }
+
+    const selectedValue = (locator) => locator.evaluate((el) => {
+      const t = el instanceof HTMLLabelElement && el.control ? el.control : el
+      return t.value ?? ""
+    }, undefined, { timeout: readTimeoutMs })
+
+    const chooseByKeyboard = async (field) => {
+      const label = field.optionLabel ?? String(field.value)
+      await field.locator.evaluate((el) => {
+        const t = el instanceof HTMLLabelElement && el.control ? el.control : el
+        t.selectedIndex = -1
+        t.focus()
+      }, undefined, { timeout: actionTimeoutMs })
+      await targetPage.keyboard.type(label)
+      await targetPage.keyboard.press("Tab")
+    }
+
+    const notes = []
+    for (let index = 0; index < fields.length; index++) {
+      const field = fields[index]
+      try {
+        field.kind = await controlKind(field.locator)
+        const isCheckable = field.kind === "checkbox" || field.kind === "radio"
+        const wantsCheck = typeof field.value === "boolean"
+        if (wantsCheck !== isCheckable) {
+          field.error = wantsCheck
+            ? `${fillFormDescribe(field.candidate)} is not a checkbox; give it a string`
+            : `${fillFormDescribe(field.candidate)} is a ${field.kind}; give it true or false`
+          continue
+        }
+        let ready = await waitUntilUsable(field.locator, enableTimeoutMs)
+        if (!ready.usable && ready.state === "disabled") {
+          // A select earlier in the form may enable this control, and some pages only react to keyboard selection.
+          const trigger = fields.slice(0, index).reverse().find((earlier) => earlier.kind === "select" && earlier.path === "select" && !earlier.error)
+          if (trigger) {
+            await chooseByKeyboard(trigger)
+            trigger.path = "keyboard"
+            const again = await waitUntilUsable(field.locator, enableTimeoutMs)
+            notes.push(`${fillFormDescribe(field.candidate)} stayed disabled ${ready.waitedMs} ms after selectOption on ${fillFormDescribe(trigger.candidate)}; chose "${trigger.optionLabel}" again by keyboard (focus, type, Tab) and it ${again.usable ? `was enabled after ${again.waitedMs} ms` : "stayed disabled"}`)
+            ready = { ...again, waitedMs: ready.waitedMs + again.waitedMs }
+          }
+        }
+        if (ready.waitedMs >= pollMs) field.waitedMs = ready.waitedMs
+        if (!ready.usable) {
+          field.error = `${fillFormDescribe(field.candidate)} stayed ${ready.state} for ${ready.waitedMs} ms`
+          continue
+        }
+        if (isCheckable) {
+          await field.locator.setChecked(field.value, { timeout: actionTimeoutMs })
+          field.path = "check"
+        } else if (field.kind === "select") {
+          const option = await findOption(field.locator, field.value)
+          if (typeof option === "string") {
+            field.error = option
+            continue
+          }
+          await field.locator.selectOption({ value: option.value }, { timeout: actionTimeoutMs })
+          field.optionLabel = option.label
+          field.path = "select"
+        } else {
+          await field.locator.fill(field.value, { timeout: actionTimeoutMs })
+          field.path = "fill"
+        }
+      } catch (error) {
+        field.error = fillFormErrorText(error)
+      }
+    }
+
+    // Read every value back after all fields are in: a later choice can reset an earlier field.
+    const results = []
+    for (const field of fields) {
+      let actual
+      let readError
+      try {
+        actual = field.kind === undefined ? undefined : await readValue(field)
+      } catch (error) {
+        readError = `read back: ${fillFormErrorText(error)}`
+      }
+      let ok = actual !== undefined && field.error === undefined
+      if (ok && field.kind === "select" && typeof field.value === "string") {
+        const expected = fillFormNormalize(field.value)
+        ok = fillFormNormalize(String(actual)) === expected
+          || fillFormNormalize(await selectedValue(field.locator).catch(() => "")) === expected
+      } else if (ok) {
+        ok = actual === field.value
+      }
+      const secret = field.kind === "password"
+      const error = field.error ?? readError
+      results.push({
+        label: field.label,
+        ref: field.candidate.id,
+        control: fillFormDescribe(field.candidate),
+        expected: secret ? "[hidden]" : field.value,
+        ...(actual === undefined ? {} : { actual: secret ? (ok ? "[hidden]" : "[hidden, differs]") : actual }),
+        ok,
+        ...(field.path ? { path: field.path } : {}),
+        ...(field.waitedMs === undefined ? {} : { waitedMs: field.waitedMs }),
+        ...(error === undefined ? {} : { error }),
+      })
+    }
+    const ok = results.every((r) => r.ok)
+
+    if (!submitButton || submitName === undefined) return { ok, submitted: false, fields: results, notes }
+    if (!ok) {
+      const failed = results.filter((r) => !r.ok).length
+      return {
+        ok,
+        submitted: false,
+        submit: { name: submitButton.name, ref: submitButton.id, clicked: false, reason: `${failed} field(s) did not read back as asked` },
+        fields: results,
+        notes,
+      }
+    }
+    await refOn(submitButton.id).click({ timeout: actionTimeoutMs })
+    return { ok, submitted: true, submit: { name: submitButton.name, ref: submitButton.id, clicked: true }, fields: results, notes }
+  }
+
   const fileInfo = () => hostSync("files", { op: "info" })
   const files = {
     get dir() { return fileInfo().dir },
@@ -1040,7 +1336,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
   const globalValues = {
     console: consoleObject, browser: browserObject, context: contextObject, page: defaultPage, state, browse, files,
     snapshot, ariaSnapshot, ref, handoff, demonstrate, screenshotWithLabels, screenshotDiff, network, pageConsole,
-    webmcp, fillInput, fillInputs,
+    webmcp, fillInput, fillInputs, fillForm,
   }
   const globalThisFacade = {
     setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone,

@@ -913,3 +913,6 @@ async fn regex_quotes_and_double_angles_are_escaped_in_selectors() {
     assert!(text.contains(r#"locator(button >> internal:has-text=/x\'y\>\>z/)"#), "{text}");
     assert!(text.contains(r#"locator(internal:text=/don't/u)"#), "{text}");
 }
+
+#[path = "fill_form_tests.rs"]
+mod fill_form_tests;
