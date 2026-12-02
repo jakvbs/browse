@@ -93,6 +93,7 @@ pub struct RenderedEntry {
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub within: Option<String>,
+    pub scope: Option<String>,
     pub interactive: bool,
     pub compact: bool,
     pub diff: bool,
@@ -124,6 +125,7 @@ impl Options {
         let int = |key: &str| args.get(key).and_then(Value::as_f64).map(|n| n.floor() as i64);
         Options {
             within: args.get("within").and_then(Value::as_str).map(str::to_string),
+            scope: args.get("scope").and_then(Value::as_str).map(str::to_string),
             interactive: args.get("interactive").and_then(Value::as_bool).unwrap_or(false),
             compact: args.get("compact").and_then(Value::as_bool).unwrap_or(true),
             diff: args.get("diff").and_then(Value::as_bool).unwrap_or(false),
@@ -157,6 +159,7 @@ struct Settings {
     /// A child frame's notes are printed only when it has no lines, so a capture with lines skips the text note's walk
     /// and geometry reads.
     discard_notes: bool,
+    scope: Option<String>,
 }
 
 impl Settings {
@@ -181,6 +184,9 @@ impl Settings {
         if self.discard_notes {
             value["discardNotes"] = json!(true);
         }
+        if let Some(scope) = &self.scope {
+            value["scope"] = json!(scope);
+        }
         value
     }
 
@@ -199,6 +205,7 @@ impl Settings {
             report_root_fallback: false,
             find_all: self.find_all,
             discard_notes: true,
+            scope: None,
         }
     }
 }
@@ -624,12 +631,13 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
     let main = page.main_frame();
     let main_generation = page.frame(&main).map(|f| f.generation).unwrap_or(0);
     let Some(within) = options.within.as_ref().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()) else {
+        let kind = if options.scope.as_deref() == Some("page") { "whole-page" } else { "page" };
         return Ok(Scope {
             frame: main,
             follows_main: true,
             settings_root: None,
             report_fallback: false,
-            signature: json!({ "kind": "page" }),
+            signature: json!({ "kind": kind }),
             owner_generation: main_generation,
             ref_root: None,
             ref_clickable: false,
@@ -864,6 +872,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         find_all: find.is_some(),
         // The document asked for, a `within` frame included, keeps its notes.
         discard_notes: false,
+        scope: (options.scope.as_deref() == Some("page")).then(|| "page".to_string()),
     };
     let signature = json!({
         "compact": settings.compact,
@@ -1071,9 +1080,13 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         };
         let root_owner = if scope.frame == main_frame { None } else { Some((scope.frame.clone(), scope.owner_generation)) };
         let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
-        // A find or within snapshot shows part of the page: refs from an earlier snapshot of the same document stay
+        // A find, within, or modal-scoped snapshot shows part of the page: refs from an earlier snapshot of the same document stay
         // usable, and stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
-        let partial = find.is_some() || scope.signature["kind"] != "page" || page_read;
+        let modal_scoped = capture.notes.iter().any(|n| n.starts_with("scoped to the open dialog"));
+        let partial = find.is_some()
+            || (scope.signature["kind"] != "page" && scope.signature["kind"] != "page-full")
+            || page_read
+            || modal_scoped;
         let merge = partial && refs.tab == Some(page.tab()) && refs.document == Some(document);
         if !merge {
             refs.selectors.clear();
@@ -1544,6 +1557,7 @@ mod tests {
             report_root_fallback: false,
             find_all: true,
             discard_notes: false,
+            scope: None,
         };
         let json = settings.to_json();
         assert_eq!((json["findAll"].as_bool(), json.get("findPattern")), (Some(true), None));
@@ -1701,7 +1715,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None, ref_clickable: false };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false, scope: None };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }
@@ -1754,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn clickable_and_icon_close_render_with_selector_roles() {
+    fn clickable_close_modal_and_persistent_ref_keys() {
         let capture: Capture = serde_json::from_value(json!({
             "entries": [
                 { "depth": 0, "role": "dialog", "name": "Edit Shoes", "root": true, "key": "s1", "priority": -1 },
@@ -1762,9 +1776,12 @@ mod tests {
                 { "depth": 1, "parentKeys": ["s1"], "role": "clickable", "name": "Saucony Guide 19", "identityName": "Saucony Guide 19", "selector": "a.edit", "selectorRole": "link", "clickable": true, "priority": 1 },
                 { "depth": 1, "parentKeys": ["s1"], "role": "clickable", "name": "Give kudos", "identityName": "Give kudos", "selector": "main > span:nth-of-type(1)", "selectorRole": "span", "clickable": true, "priority": 1 }
             ],
-            "truncated": false
+            "truncated": false,
+            "notes": ["scoped to the open dialog \"Edit Shoes\" (jQuery UI dialog); the page behind it is not shown (scope: \"page\" to include it)"]
         }))
         .unwrap();
+        assert_eq!(capture.notes.len(), 1);
+        assert!(capture.notes[0].starts_with("scoped to the open dialog \"Edit Shoes\""));
 
         let rendered = render_capture(&capture);
         assert_eq!(rendered.entries[1].prefix, "  - button \"Close\"");
@@ -1776,5 +1793,10 @@ mod tests {
         assert_eq!(rendered.entries[3].prefix, "  - clickable \"Give kudos\"");
         assert!(rendered.entries[3].clickable);
         assert_eq!(rendered.entries[3].role.as_deref(), Some("span"));
+        // Options parse scope default properly.
+        let defaults = Options::from_args(&json!({}));
+        assert_eq!(defaults.scope, None);
+        let explicit = Options::from_args(&json!({ "scope": "page" }));
+        assert_eq!(explicit.scope.as_deref(), Some("page"));
     }
 }

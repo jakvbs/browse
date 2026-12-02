@@ -28,6 +28,7 @@ export type SnapshotCaptureSettings = {
   readonly interactive: boolean
   readonly maxCandidates: number
   readonly maxItems: number
+  readonly scope?: "page"
   readonly rootSelector: string | undefined
   readonly rootRole: string | undefined
   readonly rootName: string | undefined

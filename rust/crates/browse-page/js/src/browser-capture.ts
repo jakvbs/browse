@@ -1,12 +1,14 @@
+import { findCustomModalInBrowser } from "./custom-modal.ts"
 import { snapshotNamingInBrowser, type SnapshotNaming } from "./naming.ts"
 import type { SnapshotCaptureResult, SnapshotCaptureSettings, SnapshotEntry } from "./types.ts"
 
 // Self-contained browser evaluation script: serialized via Function.prototype.toString() into page.evaluate().
-// Do not reference module-level runtime imports inside captureSnapshotInBrowser; browserCapture passes `naming`.
+// Do not reference module-level runtime imports inside captureSnapshotInBrowser; browserCapture passes both helpers.
 const captureSnapshotInBrowser = (
   rootOrSettings: Element | SnapshotCaptureSettings,
   locatorSettings: SnapshotCaptureSettings | undefined,
   naming: SnapshotNaming,
+  findCustomModal: typeof findCustomModalInBrowser,
 ): SnapshotCaptureResult => {
   type BrowserEntry = SnapshotEntry
   const settings = locatorSettings ?? rootOrSettings as SnapshotCaptureSettings
@@ -195,6 +197,18 @@ const captureSnapshotInBrowser = (
   }
   let autoScopedMain = false
   let rootNote: string | undefined
+
+  const modalName = (element: Element): string => {
+    const named = structuralName(element, "dialog") || normalize(element.querySelector(".ui-dialog-title, .modal-title")?.textContent ?? "")
+    return truncate(named || safeText(element), 60)
+  }
+  const noteModal = (element: Element, kind: string): Element => {
+    if (window.top === window) {
+      const name = modalName(element)
+      rootNote = `scoped to the open dialog${name ? ` "${quote(name)}"` : ""} (${kind}); the page behind it is not shown (scope: "page" to include it)`
+    }
+    return element
+  }
   const root = rootOrSettings instanceof Element
     ? rootOrSettings
     : (() => {
@@ -215,6 +229,7 @@ const captureSnapshotInBrowser = (
         }
         const fallbackRoot = (document.body ?? document.documentElement) as Element | null
         if (!fallbackRoot) return null
+        if (settings.scope === "page") return fallbackRoot
         const isInertOrAriaHidden = (element: Element): boolean => {
           if (closestDeep(element, "[aria-hidden='true' i]")) return true
           if ((styleOf(element) as CSSStyleDeclaration & { interactivity?: string }).interactivity === "inert") return true
@@ -230,7 +245,7 @@ const captureSnapshotInBrowser = (
         const modals = dialogs.filter((dialog) =>
           dialog.matches(":modal, [aria-modal='true' i]") || Boolean(closestDeep(dialog, "[data-focus-lock-disabled='false']")),
         )
-        if (modals.length === 1) return modals[0]!
+        if (modals.length === 1) return noteModal(modals[0]!, "modal dialog")
         if (modals.length > 1) {
           type HitTree = (Document | ShadowRoot) & {
             elementFromPoint?: (x: number, y: number) => Element | null
@@ -426,15 +441,17 @@ const captureSnapshotInBrowser = (
             if (topNative.length === 1) {
               const activeNative = topNative[0]!
               const nested = modals.filter((dialog) => !dialog.matches(":modal") && nearestNativeModal(dialog) === activeNative)
-              if (nested.length === 0) return activeNative
+              if (nested.length === 0) return noteModal(activeNative, "modal dialog")
               const topNested = pickTopmost(nested)
-              return topNested.length === 1 ? topNested[0]! : activeNative
+              return noteModal(topNested.length === 1 ? topNested[0]! : activeNative, "modal dialog")
             }
           } else {
             const pool = pickTopmost(modals)
-            if (pool.length === 1) return pool[0]!
+            if (pool.length === 1) return noteModal(pool[0]!, "modal dialog")
           }
         }
+        const customModal = findCustomModal(naming)
+        if (customModal) return noteModal(customModal.element, customModal.kind)
         const isOpenListboxOrMenu = (menu: Element): boolean => {
           if (!isVisible(menu)) return false
           if (menu.getAttribute("aria-label") === "slider" || menu.getAttribute("aria-roledescription") === "carousel") return false
@@ -1455,5 +1472,5 @@ export const browserCapture = new Function(
   "locatorSettings",
   `const __name = (target) => target
 const naming = (${snapshotNamingInBrowser.toString()})()
-return (${captureSnapshotInBrowser.toString()})(rootOrSettings, locatorSettings, naming)`,
+return (${captureSnapshotInBrowser.toString()})(rootOrSettings, locatorSettings, naming, ${findCustomModalInBrowser.toString()})`,
 ) as (rootOrSettings: Element | SnapshotCaptureSettings, locatorSettings?: SnapshotCaptureSettings) => SnapshotCaptureResult

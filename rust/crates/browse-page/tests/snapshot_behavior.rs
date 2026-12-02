@@ -74,7 +74,7 @@ window.closeEdit = () => document.querySelectorAll(".ui-widget-overlay, .ui-dial
 
     let snap = h.ok("snapshot", json!({})).await;
     let guide = ref_of(&snap, "clickable \"Saucony Guide 19\"");
-    let _hoka = ref_of(&snap, "clickable \"Hoka Clifton 9\"");
+    let hoka = ref_of(&snap, "clickable \"Hoka Clifton 9\"");
     let add = ref_of(&snap, "clickable \"Add Shoes\"");
     let kudos = ref_of(&snap, "clickable \"Give kudos\"");
     assert!(!snap.contains("link \"Saucony Guide 19\""), "{snap}");
@@ -90,12 +90,21 @@ window.closeEdit = () => document.querySelectorAll(".ui-widget-overlay, .ui-dial
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
     assert!(miss.contains(&format!("no link named \"Add Shoes\"; the snapshot has clickable \"Add Shoes\" [ref={add}]: use ref(\"{add}\")")), "{miss}");
 
-    // Icon-only close button is named "Close".
+    // Open jQuery UI modal dialog: snapshot auto-scopes to it, names the icon-only close button "Close".
     h.ok("eval", json!({ "expression": "window.openEdit()", "world": "main" })).await;
-    let scoped = h.ok("snapshot", json!({ "within": ".ui-dialog" })).await;
+    let scoped = h.ok("snapshot", json!({})).await;
+    assert!(scoped.starts_with("scoped to the open dialog \"Edit Shoes\" (jQuery UI dialog); the page behind it is not shown (scope: \"page\" to include it)\n"), "{scoped}");
+    assert!(!scoped.contains("Saucony Guide 19"), "{scoped}");
     let close = ref_of(&scoped, "button \"Close\"");
     h.ok("click", json!({ "ref": close })).await;
     assert_eq!(h.ok("eval", json!({ "expression": "window.clicked.at(-1)", "world": "main" })).await, "\"close\"");
+
+    // scope: "page" includes the page behind the dialog and preserves the original ref ids.
+    let whole = h.ok("snapshot", json!({ "scope": "page" })).await;
+    assert!(!whole.starts_with("scoped to"), "{whole}");
+    assert_eq!(ref_of(&whole, "clickable \"Saucony Guide 19\""), guide);
+    assert_eq!(ref_of(&whole, "clickable \"Hoka Clifton 9\""), hoka);
+    assert_eq!(ref_of(&whole, "button \"Close\""), close);
 
     // Renaming a clickable ref makes it fail stale cleanly.
     h.ok("eval", json!({ "expression": "window.closeEdit(); document.getElementById('kudos').textContent = 'Kudos given'", "world": "main" })).await;

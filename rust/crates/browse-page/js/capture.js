@@ -253,7 +253,7 @@ const naming = (() => {
     identityNameFor: (element, role) => nameFromAuthorOnlyRoles.has(role) ? authorAccessibleName(element) : accessibleName(element)
   };
 })()
-return ((rootOrSettings, locatorSettings, naming) => {
+return ((rootOrSettings, locatorSettings, naming, findCustomModal) => {
   const settings = locatorSettings ?? rootOrSettings, truncate = (value, maxLength) => {
     if (value.length <= maxLength)
       return value;
@@ -426,7 +426,16 @@ return ((rootOrSettings, locatorSettings, naming) => {
     return results;
   };
   let autoScopedMain = !1, rootNote;
-  const root = rootOrSettings instanceof Element ? rootOrSettings : (() => {
+  const modalName = (element) => {
+    const named = structuralName(element, "dialog") || normalize(element.querySelector(".ui-dialog-title, .modal-title")?.textContent ?? "");
+    return truncate(named || safeText(element), 60);
+  }, noteModal = (element, kind) => {
+    if (window.top === window) {
+      const name = modalName(element);
+      rootNote = `scoped to the open dialog${name ? ` "${quote(name)}"` : ""} (${kind}); the page behind it is not shown (scope: "page" to include it)`;
+    }
+    return element;
+  }, root = rootOrSettings instanceof Element ? rootOrSettings : (() => {
     if (settings.rootSelector) {
       const matches = Array.from(document.querySelectorAll(settings.rootSelector));
       if (matches.length === 1)
@@ -444,6 +453,8 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const fallbackRoot = document.body ?? document.documentElement;
     if (!fallbackRoot)
       return null;
+    if (settings.scope === "page")
+      return fallbackRoot;
     const isInertOrAriaHidden = (element) => {
       if (closestDeep(element, "[aria-hidden='true' i]"))
         return !0;
@@ -458,7 +469,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !1;
     }, dialogs = querySelectorAllDeep(document, "dialog, [role='dialog' i], [role='alertdialog' i]").filter((dialog) => isVisible(dialog) && !isInertOrAriaHidden(dialog)), modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true' i]") || Boolean(closestDeep(dialog, "[data-focus-lock-disabled='false']")));
     if (modals.length === 1)
-      return modals[0];
+      return noteModal(modals[0], "modal dialog");
     if (modals.length > 1) {
       const innermostOf = (candidates) => {
         if (candidates.length <= 1)
@@ -643,16 +654,19 @@ return ((rootOrSettings, locatorSettings, naming) => {
         if (topNative.length === 1) {
           const activeNative = topNative[0], nested = modals.filter((dialog) => !dialog.matches(":modal") && nearestNativeModal(dialog) === activeNative);
           if (nested.length === 0)
-            return activeNative;
+            return noteModal(activeNative, "modal dialog");
           const topNested = pickTopmost(nested);
-          return topNested.length === 1 ? topNested[0] : activeNative;
+          return noteModal(topNested.length === 1 ? topNested[0] : activeNative, "modal dialog");
         }
       } else {
         const pool = pickTopmost(modals);
         if (pool.length === 1)
-          return pool[0];
+          return noteModal(pool[0], "modal dialog");
       }
     }
+    const customModal = findCustomModal(naming);
+    if (customModal)
+      return noteModal(customModal.element, customModal.kind);
     const isOpenListboxOrMenu = (menu) => {
       if (!isVisible(menu))
         return !1;
@@ -1520,5 +1534,91 @@ return ((rootOrSettings, locatorSettings, naming) => {
     ...needsSettle ? { needsSettle: !0 } : {},
     ...notes.length > 0 ? { notes } : {}
   };
-})(rootOrSettings, locatorSettings, naming)
+})(rootOrSettings, locatorSettings, naming, ({ isVisible, styleOf }) => {
+  const topmostOf = (candidates) => {
+    const hit = candidates.filter((candidate) => {
+      const rect = candidate.getBoundingClientRect(), top = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return top !== null && top !== void 0 && candidate.contains(top);
+    });
+    return (hit.length > 0 ? hit : candidates).at(-1);
+  }, uiDialogs = Array.from(document.querySelectorAll(".ui-dialog")).filter(isVisible);
+  if (uiDialogs.length > 0 && Array.from(document.querySelectorAll(".ui-widget-overlay")).some(isVisible))
+    return { element: topmostOf(uiDialogs), kind: "jQuery UI dialog" };
+  const width = window.innerWidth, height = window.innerHeight;
+  if (typeof document.elementsFromPoint !== "function" || width < 100 || height < 100)
+    return;
+  const page = [document.documentElement, document.body], fullViewport = (element) => {
+    const position = styleOf(element).position;
+    if (position !== "fixed" && position !== "absolute")
+      return !1;
+    const rect = element.getBoundingClientRect();
+    return rect.left <= 2 && rect.top <= 2 && rect.right >= width - 2 && rect.bottom >= height - 2;
+  }, alpha = (color) => {
+    if (color === "transparent")
+      return 0;
+    const parts = /rgba?\(([^)]*)\)/.exec(color)?.[1]?.split(/[,\s/]+/).filter(Boolean) ?? [];
+    return parts.length >= 4 ? Number.parseFloat(parts[3]) : 1;
+  }, dims = (element) => {
+    const style = styleOf(element);
+    if (style.pointerEvents === "none" || Number.parseInt(style.zIndex, 10) < 0)
+      return !1;
+    const background = alpha(style.backgroundColor), opacity = Number.parseFloat(style.opacity);
+    return (style.backdropFilter ?? "none") !== "none" || background > 0 && background * opacity < 1;
+  }, cornerStacks = [[4, 4], [width - 5, 4], [4, height - 5], [width - 5, height - 5]].map(([x, y]) => document.elementsFromPoint(x, y)), overlay = cornerStacks[0].find((element) => !page.includes(element) && fullViewport(element) && dims(element));
+  if (!overlay)
+    return;
+  const onTopAt = (stack) => {
+    const index = stack.indexOf(overlay);
+    return index !== -1 && stack.slice(0, index).every((element) => fullViewport(element) && !element.contains(overlay));
+  };
+  if (!cornerStacks.every(onTopAt))
+    return;
+  const layers = new Set(cornerStacks.flatMap((stack) => stack.slice(0, stack.indexOf(overlay) + 1))), points = [], around = [
+    ...[...layers].flatMap((layer) => Array.from(layer.children)),
+    ...[overlay.previousElementSibling, overlay.nextElementSibling, overlay.nextElementSibling?.nextElementSibling].filter((element) => element !== null && element !== void 0)
+  ];
+  for (const element of around.slice(0, 24)) {
+    const rect = element.getBoundingClientRect();
+    if (rect.width >= 1 && rect.height >= 1)
+      points.push([rect.left + rect.width / 2, rect.top + rect.height / 2]);
+  }
+  for (let row = 1;row <= 5; row++)
+    for (let column = 1;column <= 5; column++)
+      points.push([width * column / 6, height * row / 6]);
+  let above, pageUnder = !1;
+  for (const [x, y] of points) {
+    if (x < 0 || y < 0 || x >= width || y >= height)
+      continue;
+    const stack = document.elementsFromPoint(x, y), index = stack.indexOf(overlay);
+    if (index === -1)
+      continue;
+    if (stack.slice(index + 1).some((element) => !element.contains(overlay)))
+      pageUnder = !0;
+    const top = stack[0];
+    if (!above && top && !layers.has(top) && index > 0)
+      above = top;
+  }
+  if (!above || !pageUnder)
+    return;
+  const branchUnder = (ancestor) => {
+    let node = above;
+    while (node && node.parentElement !== ancestor)
+      node = node.parentElement;
+    return node ?? void 0;
+  };
+  let common = overlay.contains(above) ? overlay : overlay.parentElement;
+  while (common && !common.contains(above))
+    common = common.parentElement;
+  let dialog = common ? branchUnder(common) : void 0;
+  while (dialog && fullViewport(dialog) && dialog !== above) {
+    const inner = branchUnder(dialog);
+    if (!inner)
+      break;
+    dialog = inner;
+  }
+  if (!dialog || page.includes(dialog) || !isVisible(dialog))
+    return;
+  const marked = above.closest?.("dialog, [role='dialog'], [role='alertdialog']");
+  return { element: marked && dialog.contains(marked) ? marked : dialog, kind: "over a full-page overlay" };
+})
 }
