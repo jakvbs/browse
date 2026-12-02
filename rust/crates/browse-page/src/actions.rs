@@ -25,6 +25,84 @@ const MOVE_WAIT: Duration = Duration::from_secs(3);
 /// Upper bound on waiting for the browser's compositor to route pointer input into a scrolled child frame.
 const HIT_SYNC_WAIT: Duration = Duration::from_secs(5);
 
+/// Only shorten the default wait. An explicit timeout means the caller wants to wait until the deadline.
+pub(crate) fn stuck_grace(page: &TabPage) -> Option<Duration> {
+    (!page.explicit_timeout).then_some(Duration::from_millis(2_400))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StuckTracker {
+    state: Option<String>,
+    since: Option<Instant>,
+}
+
+impl StuckTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a missing state at `now`. Returns `Some(elapsed)` once a fail-fast state (`"visible"`, `"enabled"`,
+    /// `"editable"`) repeats consecutively for at least `grace`. `"stable"` (animations) resets the streak.
+    pub(crate) fn record(&mut self, missing: &str, now: Instant, grace: Duration) -> Option<Duration> {
+        if !matches!(missing, "visible" | "enabled" | "editable") {
+            self.state = None;
+            self.since = None;
+            return None;
+        }
+        if self.state.as_deref() != Some(missing) {
+            self.state = Some(missing.to_string());
+            self.since = Some(now);
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.since.unwrap_or(now));
+        (elapsed >= grace).then_some(elapsed)
+    }
+}
+
+async fn wait_states<F, Fut>(
+    name: &str,
+    timeout: Duration,
+    deadline: Instant,
+    grace: Option<Duration>,
+    poll: Duration,
+    editable_reason: &str,
+    mut check: F,
+) -> std::result::Result<(), Prepare>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<String, Prepare>>,
+{
+    let mut stuck = StuckTracker::new();
+    loop {
+        let state = check().await?;
+        match state.as_str() {
+            "ok" => return Ok(()),
+            "notconnected" => return Err(Prepare::Detached),
+            missing => {
+                let now = Instant::now();
+                let reason = match missing {
+                    "visible" => "is not visible",
+                    "enabled" => "is disabled",
+                    "editable" => editable_reason,
+                    "stable" => "keeps moving (it is animating)",
+                    other => other,
+                };
+                if now >= deadline {
+                    return Err(Prepare::Failed(target::miss(format!("{name} {reason}; waited {} ms", timeout.as_millis()))));
+                }
+                if let Some(grace) = grace && let Some(elapsed) = stuck.record(missing, now, grace) {
+                    return Err(Prepare::Failed(target::miss(format!("{name} {reason}; waited {} ms", elapsed.as_millis()))));
+                }
+                let wait = poll.min(deadline.saturating_duration_since(now));
+                if wait.is_zero() {
+                    return Err(Prepare::Failed(target::miss(format!("{name} {reason}; waited {} ms", timeout.as_millis()))));
+                }
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct PointerOptions {
     pub timeout: Duration,
@@ -111,26 +189,11 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
     if !options.force {
         let states: Vec<&str> = if options.enabled { vec!["visible", "enabled", "stable"] } else { vec!["visible", "stable"] };
-        loop {
+        wait_states(&name, options.timeout, deadline, stuck_grace(page), RETRY, "is not editable", || async {
             let state = page.call_element(element, "checkStates", vec![v(&states)], true).await?;
-            match state.as_str().unwrap_or("ok") {
-                "ok" => break,
-                "notconnected" => return Err(Prepare::Detached),
-                missing => {
-                    if Instant::now() >= deadline {
-                        let reason = match missing {
-                            "visible" => "is not visible",
-                            "enabled" => "is disabled",
-                            "editable" => "is not editable",
-                            "stable" => "keeps moving (it is animating)",
-                            other => other,
-                        };
-                        return Err(Prepare::Failed(target::miss(format!("{name} {reason}; waited {} ms", options.timeout.as_millis()))));
-                    }
-                    tokio::time::sleep(RETRY).await;
-                }
-            }
-        }
+            Ok(state.as_str().unwrap_or("ok").to_string())
+        })
+        .await?;
     }
     match reach(page, input, resolved, deadline, options, true).await? {
         Some(point) => Ok(point),
@@ -715,24 +778,16 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
         return Ok(());
     }
     let timeout = deadline.saturating_duration_since(Instant::now());
-    loop {
+    let name = if resolved.label.is_empty() { "the field" } else { &resolved.label };
+    match wait_states(name, timeout, deadline, stuck_grace(page), RETRY, "is read-only", || async {
         let state = page.call_element(&resolved.element, "checkStates", vec![v(["visible", "enabled", "editable"])], true).await?;
-        match state.as_str().unwrap_or("ok") {
-            "ok" => return Ok(()),
-            "notconnected" => return Err(target::miss(format!("{} was removed from the page; take a new snapshot", resolved.label))),
-            missing => {
-                if Instant::now() >= deadline {
-                    let reason = match missing {
-                        "visible" => "is not visible",
-                        "enabled" => "is disabled",
-                        "editable" => "is read-only",
-                        other => other,
-                    };
-                    return Err(target::miss(format!("{} {reason}; waited {} ms", if resolved.label.is_empty() { "the field" } else { &resolved.label }, timeout.as_millis())));
-                }
-                tokio::time::sleep(RETRY).await;
-            }
-        }
+        Ok(state.as_str().unwrap_or("ok").to_string())
+    })
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(Prepare::Detached) => Err(target::miss(format!("{} was removed from the page; take a new snapshot", resolved.label))),
+        Err(Prepare::Failed(error)) => Err(error),
     }
 }
 
@@ -1057,8 +1112,9 @@ impl EscapePress {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_arg, hold_arg, moved};
+    use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct NoCdp(tokio::sync::broadcast::Sender<browse_cdp::CdpEvent>);
 
@@ -1135,5 +1191,109 @@ mod tests {
         assert!(!moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 20.2, 5.0, 5.0]));
         assert!(moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 26.0, 5.0, 5.0]));
         assert!(moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 20.0, 5.0, 9.0]));
+    }
+
+    #[test]
+    fn stuck_tracker_fails_fast_on_consecutive_visible_or_enabled_only() {
+        let t0 = Instant::now();
+        let grace = Duration::from_millis(2_400);
+        let mut tracker = StuckTracker::new();
+
+        assert_eq!(tracker.record("visible", t0, grace), None);
+        assert_eq!(tracker.record("visible", t0 + Duration::from_millis(2_399), grace), None);
+        assert_eq!(tracker.record("visible", t0 + Duration::from_millis(2_400), grace), Some(Duration::from_millis(2_400)));
+
+        // Switching state resets the timer.
+        assert_eq!(tracker.record("enabled", t0 + Duration::from_millis(2_500), grace), None);
+        assert_eq!(tracker.record("enabled", t0 + Duration::from_millis(4_800), grace), None);
+        assert_eq!(tracker.record("enabled", t0 + Duration::from_millis(4_900), grace), Some(Duration::from_millis(2_400)));
+
+        // Animations ("stable") never trip fail-fast and reset any previous streak.
+        assert_eq!(tracker.record("stable", t0 + Duration::from_millis(5_000), grace), None);
+        assert_eq!(tracker.record("stable", t0 + Duration::from_millis(12_000), grace), None);
+        assert_eq!(tracker.record("visible", t0 + Duration::from_millis(12_100), grace), None);
+        assert_eq!(tracker.record("visible", t0 + Duration::from_millis(14_000), grace), None);
+        assert_eq!(tracker.record("visible", t0 + Duration::from_millis(14_500), grace), Some(Duration::from_millis(2_400)));
+    }
+
+    #[tokio::test]
+    async fn wait_states_fails_fast_on_hidden_and_disabled_and_honors_shorter_timeouts() {
+        // Hidden fails fast well before a 10 s timeout, reporting "is not visible".
+        let grace = Duration::from_millis(120);
+        let started = Instant::now();
+        let err = wait_states(
+            "button \"Retire\"",
+            Duration::from_secs(10),
+            started + Duration::from_secs(10),
+            Some(grace),
+            Duration::from_millis(20),
+            "is not editable",
+            || async { Ok("visible".to_string()) },
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= grace && elapsed < Duration::from_secs(1), "took {elapsed:?}");
+        match err {
+            Prepare::Failed(e) => assert!(e.to_string().contains("is not visible"), "{e}"),
+            Prepare::Detached => panic!("expected Failed"),
+        }
+
+        // Disabled fails fast reporting "is disabled".
+        let started = Instant::now();
+        let err = wait_states(
+            "textbox \"Model\"",
+            Duration::from_secs(10),
+            started + Duration::from_secs(10),
+            Some(grace),
+            Duration::from_millis(20),
+            "is read-only",
+            || async { Ok("enabled".to_string()) },
+        )
+        .await
+        .unwrap_err();
+        match err {
+            Prepare::Failed(e) => assert!(e.to_string().contains("is disabled"), "{e}"),
+            Prepare::Detached => panic!("expected Failed"),
+        }
+
+        // A shorter caller timeout (< grace) still ends at the caller's deadline.
+        let started = Instant::now();
+        let short = Duration::from_millis(60);
+        let err = wait_states(
+            "button \"Save\"",
+            short,
+            started + short,
+            None,
+            Duration::from_millis(15),
+            "is not editable",
+            || async { Ok("visible".to_string()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(300));
+        match err {
+            Prepare::Failed(e) => assert!(e.to_string().contains("is not visible; waited 60 ms"), "{e}"),
+            Prepare::Detached => panic!("expected Failed"),
+        }
+
+        // An animating element ("stable") keeps waiting past grace and succeeds once stable.
+        let calls = AtomicUsize::new(0);
+        let started = Instant::now();
+        let ok = wait_states(
+            "button \"Slide\"",
+            Duration::from_secs(5),
+            started + Duration::from_secs(5),
+            Some(Duration::from_millis(60)),
+            Duration::from_millis(20),
+            "is not editable",
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(if n < 6 { "stable" } else { "ok" }.to_string()) }
+            },
+        )
+        .await;
+        assert!(ok.is_ok(), "stable animation should wait past grace and succeed");
+        assert!(started.elapsed() >= Duration::from_millis(100));
     }
 }

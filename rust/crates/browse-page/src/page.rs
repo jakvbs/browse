@@ -177,6 +177,8 @@ impl Drop for TransientScope {
 
 pub struct TabPage {
     shared: Arc<Shared>,
+    /// Set only on an input call's view. Even an explicit 0 or the default duration overrides early cutoffs.
+    pub(crate) explicit_timeout: bool,
     /// Driver used for caller-driven calls (scoped on `with_eviction` views; `shared.driver` stays unscoped for the
     /// background event pump and handle releases).
     driver: Arc<dyn TabDriver>,
@@ -270,6 +272,7 @@ impl TabPage {
         let pump = tokio::spawn(pump(shared.clone(), events));
         let page = Arc::new(TabPage {
             shared: shared.clone(),
+            explicit_timeout: false,
             driver: driver.clone(),
             world_lock: Arc::new(tokio::sync::Mutex::new(())),
             input: Arc::new(tokio::sync::Mutex::new(crate::human::InputState::default())),
@@ -290,9 +293,10 @@ impl TabPage {
 
     /// Returns a per-call view of this `TabPage` with its own transient-handle scope, sharing locks, state, driver,
     /// and the event pump with `self` (dropping the view never aborts the pump).
-    pub(crate) fn scoped(self: &Arc<Self>) -> Arc<TabPage> {
+    pub(crate) fn scoped(self: &Arc<Self>, explicit_timeout: bool) -> Arc<TabPage> {
         Arc::new(TabPage {
             shared: self.shared.clone(),
+            explicit_timeout,
             driver: self.driver.clone(),
             world_lock: self.world_lock.clone(),
             input: self.input.clone(),
@@ -312,6 +316,7 @@ impl TabPage {
         };
         Arc::new(TabPage {
             shared: self.shared.clone(),
+            explicit_timeout: self.explicit_timeout,
             driver,
             world_lock: self.world_lock.clone(),
             input: self.input.clone(),

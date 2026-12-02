@@ -171,6 +171,15 @@ impl PageTab {
         ctx: &ToolContext,
         eviction: Option<&browse_core::EvictionBudget>,
     ) -> Result<Arc<TabPage>> {
+        self.page_for_call(ctx, eviction, false).await
+    }
+
+    pub(crate) async fn page_for_call(
+        &self,
+        ctx: &ToolContext,
+        eviction: Option<&browse_core::EvictionBudget>,
+        explicit_timeout: bool,
+    ) -> Result<Arc<TabPage>> {
         let tab = self.tab;
         let driver = ctx.browser.tab_driver(tab).await?;
         let slot = {
@@ -189,7 +198,7 @@ impl PageTab {
             }
         };
         let page = slot.page.get_or_try_init(|| TabPage::attach_with_eviction(tab, slot.driver.clone(), eviction)).await?;
-        let scoped = page.scoped();
+        let scoped = page.scoped(explicit_timeout);
         let view = match eviction {
             Some(budget) => scoped.with_eviction(budget.clone()),
             None => scoped,

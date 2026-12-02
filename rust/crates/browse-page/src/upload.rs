@@ -127,7 +127,6 @@ pub(crate) async fn upload(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
     let files = parse_upload_files(args.get("files"))?;
     let files: Vec<UploadFile> = files.iter().map(|file| file.checked(&c.ctx.file_roots)).collect::<Result<_>>()?;
     let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
-    let explicit_timeout = args.get("timeout").and_then(Value::as_u64).is_some();
     run_action(&c, AfterOptions { expect_navigation: false, ..AfterOptions::default() }, move |c, input, out| {
         Box::pin(async move {
             let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
@@ -135,7 +134,7 @@ pub(crate) async fn upload(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
             let (target, interception) = match c.page.call_element_result(&resolved.element.frame, "fileInput", vec![Arg::Element(resolved.element.clone())], true).await? {
                 ElementOr::Element(element) => (element, None),
                 ElementOr::Status(_) => {
-                    let (target, interception) = upload_through_file_chooser(c, input, &spec, &name, timeout, explicit_timeout).await?;
+                    let (target, interception) = upload_through_file_chooser(c, input, &spec, &name, timeout).await?;
                     (target, Some(interception))
                 }
             };
@@ -209,7 +208,6 @@ async fn upload_through_file_chooser(
     spec: &Spec,
     name: &str,
     timeout: Duration,
-    explicit_timeout: bool,
 ) -> Result<(crate::page::Element, ChooserInterception)> {
     let (resolved, at) = actions::locate(
         &c.page,
@@ -226,7 +224,7 @@ async fn upload_through_file_chooser(
     let clicked = async {
         input.click_after_move("left", 1).await?;
         let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(1));
-        let wait = if explicit_timeout { remaining } else { remaining.min(Duration::from_secs(2)) };
+        let wait = if c.page.explicit_timeout { remaining } else { remaining.min(Duration::from_secs(2)) };
         match c.page.driver().take_file_chooser(wait).await.map_err(crate::page::driver_error)? {
             Some(FileChooser { frame, input: Some(handle) }) => {
                 if frame.as_str() != resolved.element.frame {

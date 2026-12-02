@@ -180,7 +180,8 @@ pub(crate) async fn open_input(ctx: &ToolContext, args: &Value, name: &str) -> R
 async fn open_input_with_eviction(ctx: &ToolContext, args: &Value, name: &str, eviction: Option<&EvictionBudget>) -> Result<Ctx> {
     let tab = browse_core::require_tab(args)?;
     let tab_state = state::tab(ctx, tab).await?;
-    let page = tab_state.page_with_eviction(ctx, eviction).await?;
+    let explicit_timeout = args.get("timeout").and_then(Value::as_u64).is_some();
+    let page = tab_state.page_for_call(ctx, eviction, explicit_timeout).await?;
     ctx.check_input(page.tab(), name, name == "scroll").await?;
     Ok(Ctx { ctx: ctx.clone(), tab_state, page })
 }
